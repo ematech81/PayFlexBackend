@@ -12,6 +12,12 @@ const bulkSms = require("./bulkSmsService");
 const sendOtp = async (phone, otp, expiryMinutes = 10) => {
   const hasToken = !!process.env.BULKSMS_API_TOKEN;
 
+  if (!hasToken && process.env.NODE_ENV === "production") {
+    // Never print or return an OTP in production — fail loudly instead.
+    console.error("[sms] BULKSMS_API_TOKEN is missing in production — OTP NOT sent.");
+    return {};
+  }
+
   if (!hasToken) {
     console.log("\n📱 [DEV OTP — no BULKSMS_API_TOKEN set] ──────────────");
     console.log(`   Phone  : ${phone}`);

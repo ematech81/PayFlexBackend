@@ -8,6 +8,7 @@ const pendingRegistrationSchema = new mongoose.Schema({
   passwordHash: { type: String, required: true, select: false },
   otpHash:      { type: String, required: true, select: false },
   otpExpires:   { type: Date,   required: true },
+  consentAt:    { type: Date },
   createdAt:    { type: Date,   default: Date.now },
 });
 

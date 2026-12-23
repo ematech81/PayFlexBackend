@@ -82,6 +82,7 @@ function getLastSentFromExpiry(expires) {
 
 // ---------- SMS Service ----------
 const { sendOtp } = require("../service/smsService");
+const reviewer = require("../util/reviewer");
 
 /**
  * Sends OTP via SMS + email.
@@ -92,7 +93,12 @@ const { sendOtp } = require("../service/smsService");
  * returned to the client for easy testing.
  */
 async function dispatchOtp(phone, email, otp) {
-  const hasToken = !!process.env.BULKSMS_API_TOKEN;
+  // The designated reviewer account uses a fixed key — never send it SMS/email.
+  if (reviewer.isReviewerPhone(phone)) return {};
+
+  // Dev mode (OTP printed + returned as devOtp) exists ONLY outside production.
+  const isProd   = process.env.NODE_ENV === "production";
+  const hasToken = !!process.env.BULKSMS_API_TOKEN || isProd;
 
   const smsJob   = () => sendOtp(phone, otp, OTP_EXP_MIN).catch(e => console.error("[otp] SMS error:", e.message));
   const emailJob = () => email
@@ -150,7 +156,15 @@ exports.register = async (req, res, next) => {
       return res.status(400).json({ success: false, errors: errors.array() });
     }
 
-    const { firstName, lastName, email, phone, password } = req.body;
+    const { firstName, lastName, email, phone, password, acceptedTerms } = req.body;
+
+    // Consent: the user must accept the Terms and Privacy Policy to create an account.
+    if (acceptedTerms !== true) {
+      return res.status(400).json({
+        success: false,
+        message: "Please accept the Terms of Service and Privacy Policy to continue.",
+      });
+    }
     const normalizedEmail = email?.toLowerCase().trim();
     const normalizedPhone = toE164(phone);
 
@@ -185,6 +199,7 @@ exports.register = async (req, res, next) => {
         passwordHash,
         otpHash,
         otpExpires: expiresAt,
+        consentAt:  new Date(),
         createdAt:  new Date(), // reset TTL on re-attempt
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -296,6 +311,7 @@ exports.verifyPhoneOtpPublic = async (req, res, next) => {
       passwordHash:    pending.passwordHash,
       isEmailVerified: false,
       isPhoneVerified: true,
+      consentAt:       pending.consentAt || new Date(),
       devices,
       walletBalance:   0,
       kyc:             "pending",
@@ -594,9 +610,15 @@ exports.verifyDeviceOtp = async (req, res, next) => {
       });
     }
 
-    // Reviewer bypass: REVIEWER_ACCESS_KEY skips OTP entirely
-    const reviewerKey = process.env.REVIEWER_ACCESS_KEY;
-    if (reviewerKey && otp.trim().toUpperCase() === reviewerKey.toUpperCase()) {
+    // Reviewer test login: ONE designated phone, env-flag gated (off by default),
+    // fixed key from env, rate-limited. See util/reviewer.js. Any other phone,
+    // or flag off, falls through to the normal OTP check below.
+    if (reviewer.isReviewerPhone(normalizedPhone)) {
+      if (!reviewer.allowAttempt(req.ip)) {
+        return res.status(429).json({ success: false, message: "Too many attempts. Please try again later." });
+      }
+    }
+    if (reviewer.isReviewerPhone(normalizedPhone) && reviewer.keyMatches(otp)) {
       const normalizedDeviceId = deviceId.trim().toLowerCase();
       if (!user.devices) user.devices = [];
       if (!user.devices.map(d => d.toLowerCase()).includes(normalizedDeviceId)) {
@@ -1276,7 +1298,7 @@ exports.changeTransactionPin = async (req, res, next) => {
 
 exports.deleteAccount = async (req, res, next) => {
   try {
-    const { pin } = req.body;
+    const { pin, acknowledgeBalance } = req.body;
     const userId = req.user.id || req.user._id;
 
     if (!pin || !/^\d{6}$/.test(pin)) {
@@ -1286,12 +1308,20 @@ exports.deleteAccount = async (req, res, next) => {
     const user = await User.findById(userId).select('+pinHash');
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-    const isMatch = await bcrypt.compare(String(pin), user.pinHash);
+    const isMatch = user.pinHash ? await bcrypt.compare(String(pin), user.pinHash) : false;
     if (!isMatch) {
       return res.status(400).json({ success: false, message: 'Incorrect PIN' });
     }
 
-    await User.findByIdAndUpdate(userId, { isActive: false, email: null, phone: `deleted_${userId}` });
+    const result = await require('../services/accountDeletion').deleteAccount({
+      userId, acknowledgeBalance: acknowledgeBalance === true,
+    });
+    if (!result.ok) {
+      return res.status(result.status || 400).json({
+        success: false, code: result.code, message: result.message,
+        ...(result.balance !== undefined && { balance: result.balance }),
+      });
+    }
 
     return res.json({ success: true, message: 'Account deleted successfully' });
   } catch (error) {

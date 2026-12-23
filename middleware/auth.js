@@ -1,6 +1,7 @@
 // middleware/auth.js
 const jwt = require('jsonwebtoken');
 const User = require('../models/user');
+const reviewerGuard = require('./reviewerGuard');
 
 /**
  * Protect Middleware
@@ -51,7 +52,8 @@ const protect = async (req, res, next) => {
       
       console.log(`✅ User authenticated: ${user.email}`);
       
-      next();
+      // Designated reviewer account may never move money (no-op for everyone else)
+      return reviewerGuard(req, res, next);
     } catch (error) {
       console.error('❌ Token verification failed:', error.message);
       

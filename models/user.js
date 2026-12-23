@@ -59,6 +59,9 @@ const userSchema = new mongoose.Schema(
     lastLogin: { type: Date },
     isActive: { type: Boolean, default: true },
 
+    // When the user accepted the Terms of Service + Privacy Policy at sign-up
+    consentAt: { type: Date },
+
     // NIN Verification
     ninVerification: {
       nin: { type: String, select: false },
