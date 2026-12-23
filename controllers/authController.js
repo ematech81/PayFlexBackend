@@ -1350,42 +1350,42 @@ exports.uploadProfilePhoto = async (req, res, next) => {
 // adding fund to wallet balance
 
 exports.addTestFunds = async (req, res, next) => {
+  // SAFETY: this endpoint mints money. It exists for local/sandbox testing only.
+  // It is OFF unless ENABLE_TEST_FUNDS=true, and can NEVER run when NODE_ENV=production.
+  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_TEST_FUNDS !== 'true') {
+    return res.status(404).json({ success: false, message: 'Not found' });
+  }
+
   try {
     const { amount } = req.body;
     const userId = req.user.id; // From auth middleware
+    const n = Number(amount);
 
-    // Validate amount
-    if (!amount || amount <= 0) {
+    if (!Number.isFinite(n) || n <= 0 || n > 100000) {
       return res.status(400).json({
         success: false,
         message: "Invalid amount",
       });
     }
 
-    // Find user and update balance
-    const user = await User.findById(userId);
-    
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
-      });
-    }
+    const walletLedger = require('../services/walletLedger');
+    const { balanceAfter } = await walletLedger.credit({
+      userId,
+      amount: n,
+      kind: 'test_funds',
+      reference: `test_${Date.now()}_${require('crypto').randomBytes(4).toString('hex')}`,
+    });
 
-    // Add funds
-    user.walletBalance = (user.walletBalance || 0) + Number(amount);
-    await user.save();
-
-    console.log(`✅ Added ₦${amount} to ${maskPhone(user.phone)}`);
+    console.log(`✅ [test-funds] Added ₦${n} to ${maskPhone(req.user.phone)}`);
 
     return res.status(200).json({
       success: true,
-      message: `₦${amount} added to your wallet`,
-      walletBalance: user.walletBalance,
+      message: `₦${n} added to your wallet`,
+      walletBalance: balanceAfter,
     });
 
   } catch (error) {
-    console.error("❌ Error adding test funds:", error);
+    console.error("❌ Error adding test funds:", error.message);
     next(error);
   }
 };

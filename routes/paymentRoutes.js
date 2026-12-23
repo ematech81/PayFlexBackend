@@ -4,6 +4,7 @@ const express = require("express");
 const { body, validationResult } = require("express-validator");
 const router = express.Router();
 const { protect } = require("../middleware/auth");
+const idempotency = require("../middleware/idempotency");
 const {
   // Core
   buyAirtime,
@@ -42,7 +43,7 @@ const {
 // ✅ Buy Airtime
 router.post(
   "/buy-airtime",
-  protect,
+  protect, idempotency(),
   [
     body("phoneNumber")
       .notEmpty()
@@ -96,7 +97,7 @@ router.get("/data-plans", protect, getDataPlans);
 // ✅ Buy Data Bundle
 router.post(
   "/buy-data",
-  protect,
+  protect, idempotency(),
   [
     body("phoneNumber")
       .notEmpty()
@@ -188,7 +189,7 @@ router.post(
 // ✅ Pay Electricity Bill
 router.post(
   "/pay-electricity",
-  protect,
+  protect, idempotency(),
   [
     body("meterNumber")
       .notEmpty()
@@ -320,7 +321,7 @@ router.post(
 // Subscribe TV (New Purchase/Change Bouquet)
 router.post(
   "/subscribe-tv",
-  protect,
+  protect, idempotency(),
   [
     body("smartcardNumber")
       .notEmpty()
@@ -384,7 +385,7 @@ router.post(
 // Renew TV Subscription
 router.post(
   "/renew-tv",
-  protect,
+  protect, idempotency(),
   [
     body("smartcardNumber")
       .notEmpty()
@@ -468,7 +469,7 @@ router.post(
 // Convert Airtime to Cash
 router.post(
   "/convert-airtime-to-cash",
-  protect,
+  protect, idempotency(),
   [
     body("network")
       .notEmpty()

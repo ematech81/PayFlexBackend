@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const User = require('../models/user');
 const Transaction = require('../models/transaction');
 const mongoose = require('mongoose');
+const walletLedger = require('../services/walletLedger');
 
 // ============================================
 // USER & PIN VERIFICATION
@@ -66,8 +67,19 @@ const validateWalletBalance = (user, amount) => {
  * and the deduction a single atomic DB operation — concurrent requests cannot
  * both succeed if the combined deduction would exceed the actual balance.
  */
-const deductWalletBalance = async (user, amount, session = null) => {
+const deductWalletBalance = async (user, amount, session = null, meta = null) => {
   const n = Number(amount);
+
+  // With a reference the debit is also written to the ledger (same session), so the
+  // balance change and its audit row commit together. See services/walletLedger.js.
+  if (meta && meta.reference) {
+    const { balanceAfter } = await walletLedger.debit({
+      userId: user._id, amount: n, kind: meta.kind || 'purchase', reference: meta.reference, session,
+    });
+    user.walletBalance = balanceAfter; // keep in-memory object in sync
+    return balanceAfter;
+  }
+
   const opts = { new: true, select: '+walletBalance' };
   if (session) opts.session = session;
 
@@ -92,8 +104,21 @@ const deductWalletBalance = async (user, amount, session = null) => {
  * Atomically refund amount to user's wallet balance using $inc.
  * No condition needed for credits — always safe to add.
  */
-const refundWalletBalance = async (user, amount, session = null) => {
+const refundWalletBalance = async (user, amount, session = null, meta = null) => {
   const n = Number(amount);
+  // With a reference (and no caller-owned session) the refund is idempotent and
+  // leaves a ledger entry: a repeat call with the same reference is a no-op.
+  if (meta && meta.reference && !session) {
+    const r = await walletLedger.creditOnce({
+      userId: user._id, amount: n, kind: meta.kind || 'refund', reference: meta.reference, meta: meta.meta,
+    });
+    if (r.duplicate) {
+      console.log(`↩️  Refund ${meta.reference} already applied — skipped.`);
+      return user.walletBalance;
+    }
+    user.walletBalance = r.balanceAfter;
+    return r.balanceAfter;
+  }
   const opts = { new: true, select: '+walletBalance' };
   if (session) opts.session = session;
 

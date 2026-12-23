@@ -2,6 +2,7 @@
 const User = require('../models/user');
 const Transaction = require('../models/transaction');
 const crypto = require('crypto');
+const walletLedger = require('../services/walletLedger');
 
 // ============================================
 // HELPER FUNCTIONS
@@ -192,8 +193,11 @@ exports.applyReferralCode = async (req, res) => {
     // Update referrer
     referrer.totalReferrals = (referrer.totalReferrals || 0) + 1;
     referrer.referralEarnings = (referrer.referralEarnings || 0) + rewardAmount;
-    referrer.walletBalance = (referrer.walletBalance || 0) + rewardAmount;
     await referrer.save();
+    await walletLedger.creditOnce({
+      userId: referrer._id, amount: rewardAmount, kind: 'referral_bonus',
+      reference: `referral:${referrer._id}:${newUserId}`,
+    });
 
     // Update new user
     newUser.referredBy = referrer._id;
@@ -329,7 +333,14 @@ exports.claimMilestoneReward = async (req, res) => {
     }
 
     // Credit reward
-    user.walletBalance = (user.walletBalance || 0) + rewardAmount;
+    // Claim the milestone first (ledger key makes a double-claim a no-op).
+    const credited = await walletLedger.creditOnce({
+      userId: user._id, amount: rewardAmount, kind: 'referral_milestone',
+      reference: `milestone:${user._id}:${milestone}`,
+    });
+    if (credited.duplicate) {
+      return res.status(400).json({ success: false, message: 'Milestone already claimed' });
+    }
     user.referralEarnings = (user.referralEarnings || 0) + rewardAmount;
     user.claimedMilestones = [...claimedMilestones, milestone];
     await user.save();
@@ -350,7 +361,7 @@ exports.claimMilestoneReward = async (req, res) => {
       data: {
         milestone,
         rewardAmount,
-        newBalance: user.walletBalance,
+        newBalance: credited.balanceAfter,
       },
     });
   } catch (error) {

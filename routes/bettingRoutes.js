@@ -4,6 +4,7 @@ const express      = require('express');
 const router       = express.Router();
 const { protect }  = require('../middleware/auth');
 const verifyPin    = require('../middleware/verifyPin');
+const idempotency  = require('../middleware/idempotency');
 const {
   getPlatforms,
   verifyAccount,
@@ -18,7 +19,7 @@ router.get('/platforms', protect, getPlatforms);
 router.post('/verify-account', protect, verifyAccount);
 
 // Fund betting wallet — requires JWT auth + transaction PIN
-router.post('/fund', protect, verifyPin, fund);
+router.post('/fund', protect, idempotency(), verifyPin, fund);
 
 // Transaction history
 router.get('/history', protect, getHistory);

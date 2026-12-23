@@ -3,6 +3,7 @@
 const mongoose   = require('mongoose');
 const User        = require('../models/user');
 const Transaction = require('../models/transaction');
+const walletLedger = require('../services/walletLedger');
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -131,20 +132,22 @@ exports.refundTransaction = async (req, res, next) => {
       return res.status(404).json({ success: false, message: 'User not found' });
     }
 
-    user.walletBalance = (user.walletBalance || 0) + tx.amount;
+    const { balanceAfter } = await walletLedger.credit({
+      userId: user._id, amount: tx.amount, kind: 'admin_refund',
+      reference: `admin_refund:${tx._id}`, meta: { by: String(req.user._id || req.user.id) }, session,
+    });
     tx.status = 'refunded';
     tx.refundedAt = new Date();
     tx.refundedBy = req.user._id || req.user.id;
     tx.refundNote = req.body.note || 'Admin refund';
 
-    await user.save({ session });
     await tx.save({ session });
     await session.commitTransaction();
 
     res.json({
       success: true,
       message: `₦${tx.amount.toLocaleString()} refunded to ${user.firstName} ${user.lastName}`,
-      newBalance: user.walletBalance,
+      newBalance: balanceAfter,
     });
   } catch (err) {
     await session.abortTransaction();

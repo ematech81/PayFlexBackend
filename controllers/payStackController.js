@@ -16,6 +16,7 @@ const crypto   = require('crypto');
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');
 const User        = require('../models/user');
+const { verifyKoraSignature, settleTopup } = require('../services/walletFunding');
 
 const KORA_BASE = 'https://api.korapay.com/merchant/api/v1';
 
@@ -87,74 +88,65 @@ exports.initializePayment = async (req, res) => {
   }
 };
 
+// ─── Provider re-query (authoritative status) ─────────────────────────────────
+const _defaultFetchCharge = async (reference) => {
+  const koraRes = await koraApi.get(`/charges/${encodeURIComponent(reference)}`, { headers: _authHeader() });
+  return koraRes.data?.data || null;
+};
+let _fetchCharge = _defaultFetchCharge;
+// Test hook only — lets tests stub the provider without touching the network.
+exports.__setFetchChargeForTests = (fn) => { _fetchCharge = fn || _defaultFetchCharge; };
+
 // ─── Verify (frontend polls this after the user pays) ─────────────────────────
+// Scoped to the calling user. The wallet is credited only after the provider
+// confirms status, currency and amount (see services/walletFunding.settleTopup).
 exports.verifyPayment = async (req, res) => {
   try {
     const { reference } = req.params;
+    const userId = req.user._id || req.user.id;
 
-    const transaction = await Transaction.findOne({ reference, type: 'wallet_topup' });
-    if (!transaction) return res.status(404).json({ success: false, message: 'Transaction not found.' });
+    const outcome = await settleTopup({
+      reference,
+      userId,
+      fetchCharge: _fetchCharge,
+      source: 'poll',
+    });
 
-    // Already credited — return current balance
-    if (transaction.status === 'success') {
-      const user = await User.findById(transaction.userId);
-      return res.json({
-        success: true,
-        status: 'success',
-        message: 'Payment already processed.',
-        data: { amount: transaction.amount, newBalance: user?.walletBalance ?? 0 },
-      });
-    }
+    switch (outcome.state) {
+      case 'not_found':
+        return res.status(404).json({ success: false, message: 'Transaction not found.' });
 
-    // Query Kora for authoritative status
-    const koraRes = await koraApi.get(`/charges/${reference}`, { headers: _authHeader() });
-    const charge  = koraRes.data?.data;
-
-    if (!charge) {
-      return res.status(502).json({ success: false, message: 'Could not fetch charge status from Kora.' });
-    }
-
-    if (charge.status === 'success') {
-      const amountPaid = Number(charge.amount); // Kora sends naira, not kobo
-      const session = await mongoose.startSession();
-      try {
-        session.startTransaction();
-        const user = await User.findById(transaction.userId).select('+walletBalance').session(session);
-        if (!user) { await session.abortTransaction(); throw new Error('User not found'); }
-
-        user.walletBalance = (user.walletBalance || 0) + amountPaid;
-        await user.save({ session });
-
-        transaction.status   = 'success';
-        transaction.amount   = amountPaid;
-        transaction.response = charge;
-        transaction.paidAt   = new Date();
-        await transaction.save({ session });
-        await session.commitTransaction();
-
-        console.log(`[koraPayController] Wallet credited ₦${amountPaid} for user ${user._id} ref ${reference}`);
-
+      case 'credited':
         return res.json({
           success: true,
           status: 'success',
-          message: `₦${amountPaid.toLocaleString()} added to your wallet.`,
-          data: { amount: amountPaid, newBalance: user.walletBalance, reference },
+          message: `₦${Number(outcome.amount).toLocaleString()} added to your wallet.`,
+          data: { amount: outcome.amount, newBalance: outcome.balance, reference },
         });
-      } catch (err) {
-        await session.abortTransaction().catch(() => {});
-        throw err;
-      } finally {
-        session.endSession();
+
+      case 'already_success': {
+        const user = await User.findById(userId);
+        return res.json({
+          success: true,
+          status: 'success',
+          message: 'Payment already processed.',
+          data: { amount: outcome.amount, newBalance: user?.walletBalance ?? 0 },
+        });
       }
-    }
 
-    // Still pending or failed
-    if (charge.status === 'failed') {
-      transaction.status = 'failed';
-      await transaction.save();
-    }
+      case 'failed':
+        return res.json({ success: true, status: 'failed', message: 'Payment was not completed.' });
 
-    return res.json({ success: true, status: charge.status, message: 'Payment not yet completed.' });
+      case 'amount_mismatch':
+        return res.json({
+          success: true,
+          status: 'failed',
+          message: 'We could not confirm this payment amount. Please contact support with your reference.',
+        });
+
+      default: // pending | in_progress
+        return res.json({ success: true, status: 'pending', message: 'Payment not yet completed.' });
+    }
   } catch (err) {
     console.error('[koraPayController] verifyPayment error:', err.message);
     return res.status(500).json({ success: false, message: 'Failed to verify payment.' });
@@ -162,69 +154,50 @@ exports.verifyPayment = async (req, res) => {
 };
 
 // ─── Webhook (Kora fires this when payment completes) ─────────────────────────
+// Signature is checked first. The wallet is credited only after we re-query Kora
+// ourselves, so the webhook body is a hint, never the source of truth.
+// Processing errors return 500 so Kora retries; retries are safe (idempotent).
 exports.handleWebhook = async (req, res) => {
-  // Always 200 — Kora retries on non-2xx
-  res.status(200).json({ received: true });
-
   try {
     // req.body is a raw Buffer (express.raw applied in server.js)
-    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body));
-    const bodyStr = rawBody.toString('utf8');
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
 
-    // Verify HMAC-SHA256 signature
-    const signature = req.headers['x-korapay-signature'];
-    const expected  = crypto
-      .createHmac('sha256', process.env.KORA_SECRET_KEY || '')
-      .update(rawBody)
-      .digest('hex');
-
-    if (!signature || signature !== expected) {
-      console.warn('[koraPayWebhook] Invalid signature — ignoring.');
-      return;
+    if (!verifyKoraSignature(rawBody, req.headers['x-korapay-signature'], process.env.KORA_SECRET_KEY)) {
+      console.warn('[koraPayWebhook] Invalid signature — rejected.');
+      return res.status(401).json({ received: false });
     }
 
     let payload;
-    try { payload = JSON.parse(bodyStr); } catch {
+    try { payload = JSON.parse(rawBody.toString('utf8')); } catch {
       console.warn('[koraPayWebhook] Could not parse body.');
-      return;
+      return res.status(400).json({ received: false });
     }
 
-    const { reference, amount, status } = payload.data || {};
-    if (!reference) return;
+    const { reference, status } = payload.data || {};
+    if (!reference) return res.status(200).json({ received: true });
 
     // ── charge.success — wallet top-up ───────────────────────────────────────
     if (payload.event === 'charge.success' && status === 'success') {
-      const transaction = await Transaction.findOne({ reference, type: 'wallet_topup' });
-      if (!transaction || transaction.status !== 'pending') {
-        console.log(`[koraPayWebhook] Ref ${reference} already processed or not found — skipping.`);
-        return;
-      }
-
-      const amountPaid = Number(amount);
-      const session = await mongoose.startSession();
-      try {
-        session.startTransaction();
-        const user = await User.findById(transaction.userId).select('+walletBalance').session(session);
-        if (!user) { await session.abortTransaction(); return; }
-
-        user.walletBalance   = (user.walletBalance || 0) + amountPaid;
-        await user.save({ session });
-        transaction.status   = 'success';
-        transaction.amount   = amountPaid;
-        transaction.response = payload.data;
-        transaction.paidAt   = new Date();
-        await transaction.save({ session });
-        await session.commitTransaction();
-        console.log(`[koraPayWebhook] Wallet credited ₦${amountPaid} for user ${user._id} ref ${reference}`);
-      } catch (err) {
-        await session.abortTransaction().catch(() => {});
-        console.error('[koraPayWebhook] Error crediting wallet:', err.message);
-      } finally {
-        session.endSession();
-      }
-      return;
+      const outcome = await settleTopup({
+        reference,
+        fetchCharge: _fetchCharge,
+        source: 'webhook',
+      });
+      console.log(`[koraPayWebhook] ref ${reference} → ${outcome.state}`);
+      return res.status(200).json({ received: true });
     }
 
+    // Everything else (transfer.* etc.) keeps its existing handling below.
+    res.status(200).json({ received: true });
+    await _handleOtherEvents(payload, reference);
+  } catch (err) {
+    console.error('[koraPayWebhook] Unhandled error:', err.message);
+    if (!res.headersSent) return res.status(500).json({ received: false });
+  }
+};
+
+async function _handleOtherEvents(payload, reference) {
+  try {
     // ── transfer.success ─────────────────────────────────────────────────────
     if (payload.event === 'transfer.success') {
       const tx = await Transaction.findOne({ reference, type: 'bank_transfer' });
@@ -251,7 +224,7 @@ exports.handleWebhook = async (req, res) => {
   } catch (err) {
     console.error('[koraPayWebhook] Unhandled error:', err.message);
   }
-};
+}
 
 // ─── Payment history ──────────────────────────────────────────────────────────
 exports.getPaymentHistory = async (req, res) => {

@@ -4,6 +4,7 @@ const express   = require('express');
 const router    = express.Router();
 const { protect }  = require('../middleware/auth');
 const verifyPin    = require('../middleware/verifyPin');
+const idempotency  = require('../middleware/idempotency');
 const {
   getCatalog,
   verifyJambProfile,
@@ -18,7 +19,7 @@ router.get('/catalog', protect, getCatalog);
 router.post('/verify-jamb', protect, verifyJambProfile);
 
 // Purchase — requires both JWT auth and transaction PIN
-router.post('/purchase', protect, verifyPin, purchase);
+router.post('/purchase', protect, idempotency(), verifyPin, purchase);
 
 // Transaction history
 router.get('/history', protect, getHistory);

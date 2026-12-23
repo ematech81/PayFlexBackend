@@ -23,6 +23,7 @@ const pushService           = require('../services/pushNotificationService');
 const ExamPinTransaction    = require('../models/ExamPinTransaction');
 const BettingTransaction    = require('../models/BettingTransaction');
 const Transaction           = require('../models/transaction');
+const { settleAirtimeToCash } = require('../services/walletFunding');
 const User                  = require('../models/user');
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
@@ -175,39 +176,24 @@ async function _processBettingWebhook(txDoc, queryResult, payload) {
 // ─── Airtime2Cash webhook processing ─────────────────────────────────────────
 async function _processA2CWebhook(txDoc, queryResult) {
   const ref = txDoc.reference;
-  const session = await mongoose.startSession();
   try {
     if (queryResult.ok && queryResult.description?.Status === 'Completed') {
-      session.startTransaction();
-
-      const user = await User.findById(txDoc.userId).select('+walletBalance').session(session);
-      if (!user) {
-        await session.abortTransaction();
-        console.error(`[vtuAfricaWebhook] A2C ref ${ref}: user ${txDoc.userId} not found — aborting.`);
-        return;
-      }
-
-      const creditAmount = txDoc.amount; // already set to userReceives at creation time
-      user.walletBalance = (user.walletBalance || 0) + creditAmount;
-      await user.save({ session });
-
-      txDoc.status = 'success';
-      txDoc.metadata = { ...txDoc.metadata, vtuReferenceId: queryResult.description?.ReferenceID };
-      await txDoc.save({ session });
-
-      await session.commitTransaction();
-      console.log(`[vtuAfricaWebhook] A2C ref ${ref} success — ₦${creditAmount} credited to user ${txDoc.userId}.`);
+      // Atomic + idempotent: claims the transaction, credits the amount we computed
+      // at creation time, and writes the ledger row in one Mongo transaction.
+      const outcome = await settleAirtimeToCash({ reference: ref });
+      console.log(`[vtuAfricaWebhook] A2C ref ${ref} → ${outcome.state}${outcome.amount ? ` (₦${outcome.amount})` : ''}.`);
     } else {
-      txDoc.status = 'failed';
-      txDoc.metadata = { ...txDoc.metadata, failureReason: queryResult.description?.message || 'Not confirmed by VTU Africa.' };
-      await txDoc.save();
+      await Transaction.updateOne(
+        { _id: txDoc._id, status: 'pending' },
+        { $set: {
+            status: 'failed',
+            'metadata.failureReason': queryResult.description?.message || 'Not confirmed by VTU Africa.',
+        } }
+      );
       console.warn(`[vtuAfricaWebhook] A2C ref ${ref} marked failed — query status: ${queryResult.description?.Status}`);
     }
   } catch (err) {
-    await session.abortTransaction().catch(() => {});
     console.error(`[vtuAfricaWebhook] Error processing A2C ref ${ref}:`, err.message);
-  } finally {
-    session.endSession();
   }
 }
 

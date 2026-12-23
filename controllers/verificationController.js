@@ -69,7 +69,20 @@ const createTransaction = async (userId, type, serviceID, amount, phoneNumber) =
  */
 const processSuccessfulVerification = async (user, transaction, apiResponse, verificationType) => {
   // Deduct from wallet and mark as verified
-  user.walletBalance -= transaction.amount;
+  // Atomic, ledger-backed debit (a read-modify-write here could lose updates or go negative).
+  try {
+    await require('../services/walletLedger').debit({
+      userId: user._id,
+      amount: transaction.amount,
+      kind: 'purchase',
+      reference: transaction.reference,
+    });
+  } catch (debitErr) {
+    // The verification was already delivered by the provider — flag for ops, do not throw.
+    console.error('[verification] CRITICAL: wallet debit failed after delivery', {
+      reference: transaction.reference, code: debitErr.code, message: debitErr.message,
+    });
+  }
   if (verificationType === 'NIN') user.isNINVerified = true;
   else if (verificationType === 'BVN') user.isBVNVerified = true;
   await user.save();

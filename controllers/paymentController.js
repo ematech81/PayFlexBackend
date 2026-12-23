@@ -28,6 +28,8 @@ const vtuAfricaService       = require('../services/vtuAfricaService');
 const vtuAfricaBillsService  = require('../services/vtuAfricaBillsService');
 const DataPlan               = require('../models/DataPlan');
 const CableTVPlan            = require('../models/CableTVPlan');
+const { settleAirtimeToCash, reversePurchase } = require('../services/walletFunding');
+const { isAmbiguousProviderError } = require('../util/providerErrors');
 const {
   deductWalletBalance: _deductWallet,
   refundWalletBalance: _refundWallet,
@@ -91,8 +93,15 @@ const _callVtpass = async (payload) => {
     (response.data.content?.transactions?.status === 'delivered' ||
      response.data.content?.transactions?.status === 'successful');
 
+  const _txStatus = response.data.content?.transactions?.status;
+  const pending   = !isSuccess && (
+    response.data.code === '099' ||
+    ['pending', 'initiated', 'processing'].includes(String(_txStatus || '').toLowerCase())
+  );
+
   return {
     success:       isSuccess,
+    pending,
     vtpassCode:    response.data.code,
     message:       response.data.response_description || 'Transaction processed',
     transactionId: response.data.content?.transactions?.transactionId || null,
@@ -100,6 +109,83 @@ const _callVtpass = async (payload) => {
     rawResponse:   response.data,
   };
 };
+
+
+// ─── Safety helpers: price lookup, vendor refs, held/pending, reversal ───────
+// Reverse a purchase exactly once (idempotent). The handler may already have set
+// status 'failed'; the reversal is still allowed from that state.
+const _reverse = (txDoc) =>
+  reversePurchase({
+    tx: txDoc,
+    reason: txDoc.failureReason || 'Provider failed',
+    allowedFrom: ['pending', 'processing', 'failed'],
+  });
+
+// Remember how to ask the vendor about this purchase later.
+const _saveVendorRef = async (txDoc, vendor, vendorRef) => {
+  txDoc.metadata = { ...(txDoc.metadata || {}), vendor, vendorRef };
+  txDoc.markModified('metadata');
+  await txDoc.save();
+};
+
+// The vendor's answer is unknown (timeout, 5xx, "pending"). Do NOT refund —
+// the reconciliation job re-queries the vendor and either confirms or reverses.
+const _holdAsPending = async (res, txDoc, { err } = {}) => {
+  txDoc.status = 'pending';
+  txDoc.metadata = {
+    ...(txDoc.metadata || {}),
+    ambiguousAt: new Date().toISOString(),
+    ambiguousReason: err ? String(err.message || 'unknown').slice(0, 200) : 'provider reported pending',
+  };
+  txDoc.markModified('metadata');
+  await txDoc.save();
+  console.warn(`[paymentController] ${txDoc.type} ref ${txDoc.reference} held as PENDING (vendor outcome unknown).`);
+  return res.status(202).json({
+    success: true,
+    pending: true,
+    message: 'Your payment is being processed. If it does not complete, your wallet will be refunded automatically.',
+    reference: txDoc.reference,
+    data: txDoc,
+  });
+};
+
+// Price comes from OUR catalogue / the vendor — never from the request body.
+const _resolveDataCost = async ({ network, variation_code }) => {
+  const key = String(network || '').toLowerCase();
+  if (_billsProvider() === 'vtpass') {
+    const serviceMap = { mtn: 'mtn-data', airtel: 'airtel-data', glo: 'glo-data', '9mobile': 'etisalat-data', etisalat: 'etisalat-data' };
+    const serviceID  = serviceMap[key] || `${key}-data`;
+    const response   = await vtpassApiGet.get(`/service-variations?serviceID=${serviceID}`, { timeout: 15000 });
+    const variations = response.data?.content?.varations || response.data?.content?.variations || [];
+    const v = variations.find((x) => x.variation_code === variation_code);
+    return v ? parseFloat(v.variation_amount) : null;
+  }
+  const networkNorm = { mtn: 'MTN', airtel: 'Airtel', glo: 'GLO', '9mobile': '9Mobile', etisalat: '9Mobile' };
+  const plan = await DataPlan.findOne({ network: networkNorm[key], dataPlanCode: variation_code, status: 'Active', provider: 'vtuafrica' });
+  return plan ? Number(plan.costPrice) : null;
+};
+
+const _resolveTvCost = async ({ provider, variation_code, subscriptionType, smartcardNumber, serviceID }) => {
+  if (_billsProvider() === 'vtpass') {
+    if (subscriptionType === 'renew') {
+      const r = await vtpassApi.post('/merchant-verify', { serviceID, billersCode: smartcardNumber });
+      const renewal = parseFloat(r.data?.content?.Renewal_Amount);
+      return Number.isFinite(renewal) && renewal > 0 ? renewal : null;
+    }
+    const response   = await vtpassApiGet.get(`/service-variations?serviceID=${serviceID}`, { timeout: 15000 });
+    const variations = response.data?.content?.varations || response.data?.content?.variations || [];
+    const v = variations.find((x) => x.variation_code === variation_code);
+    return v ? parseFloat(v.variation_amount) : null;
+  }
+  if (!variation_code) return null;
+  const plan = await CableTVPlan.findOne({
+    provider: String(provider).toLowerCase(), variationCode: variation_code, status: 'Active', vtuProvider: 'vtuafrica',
+  });
+  return plan ? Number(plan.costPrice) : null;
+};
+
+// Tolerate sub-naira rounding only; anything else means the app showed a stale/forged price.
+const _priceMatches = (clientAmount, serverCost) => Math.abs(Number(clientAmount) - Number(serverCost)) <= 1;
 
 // ─── Airtime ──────────────────────────────────────────────────────────────────
 const buyAirtime = async (req, res) => {
@@ -147,10 +233,13 @@ const buyAirtime = async (req, res) => {
         pricingConfigVersion: pricingService.getConfigVersion(),
       });
       await txDoc.save({ session });
-      await _deductWallet(user, pricing.userPays, session);
+      await _deductWallet(user, pricing.userPays, session, { reference, kind: 'purchase' });
       await session.commitTransaction();
     } catch (dbErr) {
       await session.abortTransaction();
+      if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
+        return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
       console.error('[paymentController] buyAirtime DB phase failed:', dbErr.message);
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
@@ -161,11 +250,13 @@ const buyAirtime = async (req, res) => {
     try {
       if (_billsProvider() === 'vtpass') {
         // ── VTpass path (unchanged) ──────────────────────────────────────────
+        await _saveVendorRef(txDoc, 'vtpass', request_id);
         const result = await _callVtpass({ request_id, serviceID, amount: String(amount), phone: phoneNumber });
+        if (result.pending) return _holdAsPending(res, txDoc, {});
         if (!result.success) {
           txDoc.status = 'failed'; txDoc.failureReason = result.message; txDoc.response = result.rawResponse;
           await txDoc.save();
-          try { await _refundWallet(user, pricing.userPays); } catch (e) {
+          try { await _reverse(txDoc); } catch (e) {
             console.error('[paymentController] CRITICAL: airtime refund failed:', { reference, amount: pricing.userPays, error: e.message });
           }
           return res.status(400).json({ success: false, message: result.message || 'Airtime purchase failed. Your wallet has been refunded.' });
@@ -176,6 +267,7 @@ const buyAirtime = async (req, res) => {
         // ── VTU Africa path ──────────────────────────────────────────────────
         const vtuNetwork = network.toLowerCase() === 'etisalat' ? '9mobile' : network.toLowerCase();
         const vtuRef     = `payflex-air-${crypto.randomUUID()}`;
+        await _saveVendorRef(txDoc, 'vtuafrica', vtuRef);
         const vtuResult  = await vtuAfricaBillsService.purchaseAirtime({
           network: vtuNetwork,
           phone:   phoneNumber,
@@ -190,9 +282,10 @@ const buyAirtime = async (req, res) => {
       }
     } catch (providerErr) {
       console.error('[paymentController] airtime provider error after debit:', providerErr.message);
+      if (isAmbiguousProviderError(providerErr)) return _holdAsPending(res, txDoc, { err: providerErr });
       txDoc.status = 'failed'; txDoc.failureReason = providerErr.message;
       await txDoc.save();
-      try { await _refundWallet(user, pricing.userPays); } catch (e) {
+      try { await _reverse(txDoc); } catch (e) {
         console.error('[paymentController] CRITICAL: airtime refund failed:', { reference, amount: pricing.userPays, error: e.message });
       }
       return res.status(502).json({ success: false, message: 'Service provider is unavailable. Your wallet has been refunded.' });
@@ -294,7 +387,14 @@ const buyDataBundle = async (req, res) => {
       phoneNumber.replace(/\s/g, '') !== (user.phoneNumber || user.phone || '').replace(/\s/g, '')
     );
 
-    const pricing = pricingService.getDataPrice({ vtpassCost: Number(amount), forSomeoneElse });
+    const vendorCost = await _resolveDataCost({ network, variation_code });
+    if (!vendorCost) {
+      return res.status(400).json({ success: false, message: 'Selected data plan is not available. Please refresh and try again.' });
+    }
+    if (!_priceMatches(amount, vendorCost)) {
+      return res.status(409).json({ success: false, message: 'The price of this plan has changed. Please refresh and try again.' });
+    }
+    const pricing = pricingService.getDataPrice({ vtpassCost: vendorCost, forSomeoneElse });
 
     if ((user.walletBalance || 0) < pricing.userPays) {
       return res.status(400).json({
@@ -321,10 +421,13 @@ const buyDataBundle = async (req, res) => {
         pricingConfigVersion: pricingService.getConfigVersion(),
       });
       await txDoc.save({ session });
-      await _deductWallet(user, pricing.userPays, session);
+      await _deductWallet(user, pricing.userPays, session, { reference, kind: 'purchase' });
       await session.commitTransaction();
     } catch (dbErr) {
       await session.abortTransaction();
+      if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
+        return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
       session.endSession();
@@ -334,10 +437,12 @@ const buyDataBundle = async (req, res) => {
     try {
       if (_billsProvider() === 'vtpass') {
         // ── VTpass path (unchanged) ──────────────────────────────────────────
-        const result = await _callVtpass({ request_id, serviceID, billersCode: phoneNumber, variation_code, amount: String(amount), phone: phoneNumber });
+        await _saveVendorRef(txDoc, 'vtpass', request_id);
+        const result = await _callVtpass({ request_id, serviceID, billersCode: phoneNumber, variation_code, amount: String(vendorCost), phone: phoneNumber });
+        if (result.pending) return _holdAsPending(res, txDoc, {});
         if (!result.success) {
           txDoc.status = 'failed'; txDoc.failureReason = result.message; txDoc.response = result.rawResponse; await txDoc.save();
-          try { await _refundWallet(user, pricing.userPays); } catch (e) {
+          try { await _reverse(txDoc); } catch (e) {
             console.error('[paymentController] CRITICAL: data refund failed:', { reference, error: e.message });
           }
           return res.status(400).json({ success: false, message: result.message || 'Data purchase failed. Your wallet has been refunded.' });
@@ -353,11 +458,12 @@ const buyDataBundle = async (req, res) => {
 
         if (!plan) {
           txDoc.status = 'failed'; txDoc.failureReason = 'Data plan not found'; await txDoc.save();
-          await _refundWallet(user, pricing.userPays);
+          await _reverse(txDoc);
           return res.status(400).json({ success: false, message: 'Selected data plan is no longer available. Your wallet has been refunded.' });
         }
 
         const vtuRef    = `payflex-data-${crypto.randomUUID()}`;
+        await _saveVendorRef(txDoc, 'vtuafrica', vtuRef);
         const vtuResult = await vtuAfricaBillsService.purchaseData({
           service:      plan.serviceCode,
           MobileNumber: phoneNumber,
@@ -372,8 +478,9 @@ const buyDataBundle = async (req, res) => {
       }
     } catch (providerErr) {
       console.error('[paymentController] data provider error after debit:', providerErr.message);
+      if (isAmbiguousProviderError(providerErr)) return _holdAsPending(res, txDoc, { err: providerErr });
       txDoc.status = 'failed'; txDoc.failureReason = providerErr.message; await txDoc.save();
-      try { await _refundWallet(user, pricing.userPays); } catch (e) {
+      try { await _reverse(txDoc); } catch (e) {
         console.error('[paymentController] CRITICAL: data refund failed:', { reference, error: e.message });
       }
       return res.status(502).json({ success: false, message: providerErr.message || 'Data purchase failed. Your wallet has been refunded.' });
@@ -508,10 +615,13 @@ const payElectricityBill = async (req, res) => {
         pricingConfigVersion: pricingService.getConfigVersion(),
       });
       await txDoc.save({ session });
-      await _deductWallet(user, pricing.userPays, session);
+      await _deductWallet(user, pricing.userPays, session, { reference, kind: 'purchase' });
       await session.commitTransaction();
     } catch (dbErr) {
       await session.abortTransaction();
+      if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
+        return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
       session.endSession();
@@ -521,10 +631,12 @@ const payElectricityBill = async (req, res) => {
     try {
       if (_billsProvider() === 'vtpass') {
         // ── VTpass path (unchanged) ──────────────────────────────────────────
+        await _saveVendorRef(txDoc, 'vtpass', request_id);
         const result = await _callVtpass({ request_id, serviceID, billersCode: meterNumber, variation_code: meterType, amount: String(amount), phone: phoneNum });
+        if (result.pending) return _holdAsPending(res, txDoc, {});
         if (!result.success) {
           txDoc.status = 'failed'; txDoc.failureReason = result.message; txDoc.response = result.rawResponse; await txDoc.save();
-          try { await _refundWallet(user, pricing.userPays); } catch (e) {
+          try { await _reverse(txDoc); } catch (e) {
             console.error('[paymentController] CRITICAL: electricity refund failed:', { reference, error: e.message });
           }
           return res.status(400).json({ success: false, message: result.message || 'Payment failed. Your wallet has been refunded.' });
@@ -535,6 +647,7 @@ const payElectricityBill = async (req, res) => {
       } else {
         // ── VTU Africa path ──────────────────────────────────────────────────
         const vtuRef    = `payflex-elec-${crypto.randomUUID()}`;
+        await _saveVendorRef(txDoc, 'vtuafrica', vtuRef);
         const vtuResult = await vtuAfricaBillsService.purchaseElectricity({
           service:   serviceID,
           meterNo:   meterNumber,
@@ -554,8 +667,9 @@ const payElectricityBill = async (req, res) => {
       }
     } catch (providerErr) {
       console.error('[paymentController] electricity provider error after debit:', providerErr.message);
+      if (isAmbiguousProviderError(providerErr)) return _holdAsPending(res, txDoc, { err: providerErr });
       txDoc.status = 'failed'; txDoc.failureReason = providerErr.message; await txDoc.save();
-      try { await _refundWallet(user, pricing.userPays); } catch (e) {
+      try { await _reverse(txDoc); } catch (e) {
         console.error('[paymentController] CRITICAL: electricity refund failed:', { reference, error: e.message });
       }
       return res.status(502).json({ success: false, message: providerErr.message || 'Payment failed. Your wallet has been refunded.' });
@@ -706,7 +820,14 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
     const serviceID = TV_PROVIDER_MAP[provider.toLowerCase()];
     if (!serviceID) return res.status(400).json({ success: false, message: `Invalid TV provider: ${provider}` });
 
-    const pricing = pricingService.getCablePrice({ vtpassCost: Number(amount) });
+    const vendorCost = await _resolveTvCost({ provider, variation_code, subscriptionType, smartcardNumber, serviceID });
+    if (!vendorCost) {
+      return res.status(400).json({ success: false, message: 'Please select a valid bouquet plan and try again.' });
+    }
+    if (!_priceMatches(amount, vendorCost)) {
+      return res.status(409).json({ success: false, message: 'The price of this plan has changed. Please refresh and try again.' });
+    }
+    const pricing = pricingService.getCablePrice({ vtpassCost: vendorCost });
 
     if ((user.walletBalance || 0) < pricing.userPays) {
       return res.status(400).json({
@@ -734,10 +855,13 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
         pricingConfigVersion: pricingService.getConfigVersion(),
       });
       await txDoc.save({ session });
-      await _deductWallet(user, pricing.userPays, session);
+      await _deductWallet(user, pricing.userPays, session, { reference, kind: 'purchase' });
       await session.commitTransaction();
     } catch (dbErr) {
       await session.abortTransaction();
+      if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
+        return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
       session.endSession();
@@ -749,13 +873,15 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
         // ── VTpass path (unchanged) ────────────────────────────────────────
         const payload = {
           request_id, serviceID, billersCode: smartcardNumber,
-          amount: String(amount), phone: phoneNum, subscription_type: subscriptionType,
+          amount: String(vendorCost), phone: phoneNum, subscription_type: subscriptionType,
         };
         if (variation_code) payload.variation_code = variation_code;
+        await _saveVendorRef(txDoc, 'vtpass', request_id);
         const result = await _callVtpass(payload);
+        if (result.pending) return _holdAsPending(res, txDoc, {});
         if (!result.success) {
           txDoc.status = 'failed'; txDoc.failureReason = result.message; txDoc.response = result.rawResponse; await txDoc.save();
-          try { await _refundWallet(user, pricing.userPays); } catch (e) {
+          try { await _reverse(txDoc); } catch (e) {
             console.error('[paymentController] CRITICAL: TV refund failed:', { reference, error: e.message });
           }
           return res.status(400).json({ success: false, message: result.message || 'TV subscription failed. Your wallet has been refunded.' });
@@ -767,15 +893,16 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
         // ── VTU Africa path ──────────────────────────────────────────────────
         if (!variation_code) {
           txDoc.status = 'failed'; txDoc.failureReason = 'variation_code required'; await txDoc.save();
-          await _refundWallet(user, pricing.userPays);
+          await _reverse(txDoc);
           return res.status(400).json({ success: false, message: 'Please select a bouquet plan. Your wallet has been refunded.' });
         }
         const vtuRef    = `payflex-tv-${crypto.randomUUID()}`;
+        await _saveVendorRef(txDoc, 'vtuafrica', vtuRef);
         const vtuResult = await vtuAfricaBillsService.purchaseTVSubscription({
           service:   provider.toLowerCase(),
           smartNo:   smartcardNumber,
           variation: variation_code,
-          costPrice: Number(amount),
+          costPrice: vendorCost,
           ref:       vtuRef,
         });
         txDoc.status        = 'success';
@@ -785,8 +912,9 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
       }
     } catch (providerErr) {
       console.error('[paymentController] TV provider error after debit:', providerErr.message);
+      if (isAmbiguousProviderError(providerErr)) return _holdAsPending(res, txDoc, { err: providerErr });
       txDoc.status = 'failed'; txDoc.failureReason = providerErr.message; await txDoc.save();
-      try { await _refundWallet(user, pricing.userPays); } catch (e) {
+      try { await _reverse(txDoc); } catch (e) {
         console.error('[paymentController] CRITICAL: TV refund failed:', { reference, error: e.message });
       }
       return res.status(502).json({ success: false, message: providerErr.message || 'TV subscription failed. Your wallet has been refunded.' });
@@ -1037,48 +1165,32 @@ const convertAirtimeToCash = async (req, res) => {
   }
 };
 
+// LEGACY airtime-to-cash webhook.
+// The live callback is /api/vtu-africa/webhook (VTUAFRICA_WEBHOOK_URL). This older
+// route used to trust the request body and had no authentication, so anyone could
+// credit a wallet. It is now OFF unless LEGACY_A2C_WEBHOOK_ENABLED=true, and when on it
+// applies the SAME checks as the live webhook (MD5 apikey + independent transaction
+// query) and credits only the amount we computed when the request was created.
 const handleAirtimeToCashWebhook = async (req, res) => {
-  const session = await mongoose.startSession();
+  if (process.env.LEGACY_A2C_WEBHOOK_ENABLED !== 'true') {
+    return res.status(404).json({ code: 404, message: 'Not found' });
+  }
   try {
-    const { ref, status, credit, message } = req.body;
+    const ref = req.body?.ref;
     if (!ref) return res.status(400).json({ code: 400, message: 'Reference missing' });
 
-    const transaction = await Transaction.findOne({ reference: ref });
-    if (!transaction) return res.status(404).json({ code: 404, message: 'Transaction not found' });
-
-    // Idempotency — already processed
-    if (transaction.status === 'success') {
-      return res.json({ code: 101, status: 'Completed', message: 'Already processed' });
+    const verification = await vtuAfricaService.verifyWebhook({ ...req.body, ref });
+    if (!verification.valid) {
+      console.warn(`[handleAirtimeToCashWebhook] Rejected (${verification.reason}) for ref ${ref}`);
+      return res.status(401).json({ code: 401, message: 'Unauthorized' });
     }
 
-    if (status === 'Completed') {
-      const creditAmount = parseFloat(credit) || transaction.amount;
-
-      session.startTransaction();
-      const user = await User.findById(transaction.userId).select('+walletBalance').session(session);
-      if (user) {
-        user.walletBalance = (user.walletBalance || 0) + creditAmount;
-        await user.save({ session });
-      }
-      transaction.status = 'success';
-      transaction.amount = creditAmount;
-      transaction.response = req.body;
-      await transaction.save({ session });
-      await session.commitTransaction();
-    } else {
-      transaction.status        = 'failed';
-      transaction.failureReason = message || 'Conversion failed';
-      transaction.response      = req.body;
-      await transaction.save();
-    }
-
+    const outcome = await settleAirtimeToCash({ reference: ref });
+    if (outcome.state === 'not_found') return res.status(404).json({ code: 404, message: 'Transaction not found' });
     return res.json({ code: 101, status: 'Completed', message: 'Webhook processed' });
   } catch (error) {
-    await session.abortTransaction().catch(() => {});
     console.error('[handleAirtimeToCashWebhook] error:', error.message);
     return res.status(500).json({ code: 500, message: 'Webhook processing failed' });
-  } finally {
-    session.endSession();
   }
 };
 

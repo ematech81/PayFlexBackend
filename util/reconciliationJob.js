@@ -39,6 +39,8 @@ const CACRegistration    = require('../models/cacRegistration');
 const Transaction        = require('../models/transaction');
 const User               = require('../models/user');
 const { refundWalletBalance } = require('./paymentHelper');
+const { settleAirtimeToCash } = require('../services/walletFunding');
+const { resolvePendingBills } = require('../services/billsReconciliation');
 
 const PENDING_GRACE_MS   = 5  * 60 * 1000; // 5 min before we start querying
 const CAC_BN_GRACE_MS    = 15 * 60 * 1000; // 15 min before polling BN status
@@ -110,6 +112,14 @@ async function runReconciliation() {
   for (const tx  of vtuTransferTxs) { await _resolveVtuTransfer(tx, staleAge);           }
   for (const reg of pendingBnRegs)  { await _resolvePendingBnRegistration(reg, staleAge); }
   for (const tx  of stuckLlcTxs)    { await _resolveStuckLlcTransaction(tx);              }
+
+  // Airtime / data / electricity / TV purchases whose vendor outcome was unknown.
+  try {
+    const bills = await resolvePendingBills();
+    console.log('[reconciliation] Bills:', JSON.stringify(bills));
+  } catch (err) {
+    console.error('[reconciliation] Bills resolution failed:', err.message);
+  }
 
   console.log('[reconciliation] Run complete.');
 }
@@ -212,20 +222,8 @@ async function _resolveA2C(tx, staleAge) {
     const desc = result.description || {};
 
     if (desc.Status === 'Completed') {
-      session.startTransaction();
-      const user = await User.findById(tx.userId).select('+walletBalance').session(session);
-      if (!user) {
-        await session.abortTransaction();
-        console.error(`[reconciliation] CRITICAL: A2C ref ${ref} — user ${tx.userId} not found.`);
-        return;
-      }
-      user.walletBalance = (user.walletBalance || 0) + tx.amount;
-      await user.save({ session });
-      tx.status = 'success';
-      tx.metadata = { ...tx.metadata, vtuReferenceId: desc.ReferenceID };
-      await tx.save({ session });
-      await session.commitTransaction();
-      console.log(`[reconciliation] A2C ref ${ref} resolved → success. ₦${tx.amount} credited to user ${tx.userId}.`);
+      const outcome = await settleAirtimeToCash({ reference: ref });
+      console.log(`[reconciliation] A2C ref ${ref} resolved → ${outcome.state}.`);
     } else {
       tx.status = 'failed';
       tx.metadata = { ...tx.metadata, failureReason: desc.message || `Reconciliation: Status=${desc.Status}` };
@@ -255,7 +253,7 @@ async function _resolveVtuTransfer(tx, staleAge) {
       console.log(`[reconciliation] VTU transfer ref ${ref} resolved → success.`);
     } else if (result?.ok === false) {
       const user = await User.findById(tx.userId).select('+walletBalance');
-      if (user) await refundWalletBalance(user, tx.amount);
+      if (user) await refundWalletBalance(user, tx.amount, null, { reference: ref, kind: 'reversal' });
       await Transaction.findByIdAndUpdate(tx._id, { status: 'failed', failureReason: desc.message || 'Failed per reconciliation', response: desc });
       console.log(`[reconciliation] VTU transfer ref ${ref} resolved → failed. ₦${tx.amount} refunded.`);
     } else {
@@ -282,7 +280,7 @@ async function _resolveTransfer(tx, staleAge) {
       console.log(`[reconciliation] Transfer ref ${ref} resolved → success.`);
     } else if (status === 'failed') {
       const user = await User.findById(tx.userId).select('+walletBalance');
-      if (user) await refundWalletBalance(user, tx.amount);
+      if (user) await refundWalletBalance(user, tx.amount, null, { reference: ref, kind: 'reversal' });
       await Transaction.findByIdAndUpdate(tx._id, {
         status:        'failed',
         failureReason: koraData?.narration || 'Transfer failed per KoraPay reconciliation',
@@ -359,7 +357,7 @@ async function _refundBnRegistration(reg, reason) {
   try {
     const user = await User.findById(reg.userId).select('+walletBalance');
     if (user) {
-      await refundWalletBalance(user, reg.userPaid);
+      await refundWalletBalance(user, reg.userPaid, null, { reference: reg.billingTransactionRef || reg.transactionRef, kind: 'reversal' });
       console.log(`[reconciliation] Refunded ₦${reg.userPaid} to user ${reg.userId} for BN reg ${reg.transactionRef}.`);
     } else {
       console.error(`[reconciliation] CRITICAL: Cannot refund — user ${reg.userId} not found for BN reg ${reg.transactionRef}.`);
@@ -387,7 +385,7 @@ async function _resolveStuckLlcTransaction(txn) {
     console.error(`[reconciliation] ALERT: LLC cac_registration ref ${ref} has been pending for >2 hours — refunding.`);
     const user = await User.findById(txn.userId).select('+walletBalance');
     if (user) {
-      await refundWalletBalance(user, txn.amount);
+      await refundWalletBalance(user, txn.amount, null, { reference: ref, kind: 'reversal' });
       console.log(`[reconciliation] Refunded ₦${txn.amount} to user ${txn.userId} for stuck LLC txn ${ref}.`);
     } else {
       console.error(`[reconciliation] CRITICAL: Cannot refund LLC txn ${ref} — user ${txn.userId} not found.`);
@@ -409,7 +407,7 @@ async function _refundUser(userId, amount, ref, type) {
       console.error(`[reconciliation] CRITICAL: Cannot refund — user ${userId} not found for ${type} ref ${ref}`);
       return;
     }
-    await refundWalletBalance(user, amount);
+    await refundWalletBalance(user, amount, null, { reference: ref, kind: 'reversal' });
     console.log(`[reconciliation] Refunded ₦${amount} to user ${userId} for failed ${type} ref ${ref}.`);
   } catch (err) {
     console.error(`[reconciliation] CRITICAL: Refund failed for ${type} ref ${ref} user ${userId}:`, err.message);
