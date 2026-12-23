@@ -3,6 +3,7 @@
 const express    = require('express');
 const router     = express.Router();
 const { protect } = require('../middleware/auth');
+const idempotency = require('../middleware/idempotency');
 const verifyPin  = require('../middleware/verifyPin');
 const {
   getStates, getCities, getRoutes, getBuses,
@@ -33,25 +34,25 @@ router.get('/bus/buses/:schedule_id', protect, getBuses);
 router.get('/bus/schedules',      protect, getSchedules);
 router.get('/bus/schedules/packages', protect, getSchedulePackages);
 router.get('/bus/seats/:schedule_id/:bus_id/:departure_date', protect, getSeats);
-router.post('/bus/buy',           protect, verifyPin, buyBusTicket);
+router.post('/bus/buy',           protect, idempotency(), verifyPin, buyBusTicket);
 
 // ── Events ────────────────────────────────────────────────────────────────────
 router.get('/events',             protect, getExperiences);
 router.get('/events/:id',         protect, getExperienceDetails);
 router.get('/events/:id/tickets', protect, getExperienceTickets);
-router.post('/events/buy',        protect, verifyPin, buyExperienceTickets);
+router.post('/events/buy',        protect, idempotency(), verifyPin, buyExperienceTickets);
 
 // ── Cinema ────────────────────────────────────────────────────────────────────
 router.get('/cinema',             protect, getMovies);
 router.get('/cinema/:id',         protect, getCinemaDetails);
 router.get('/cinema/:id/dates/:month', protect, getAvailableDates);
 router.get('/cinema/:id/tickets', protect, getCinemaTicketTypes);
-router.post('/cinema/buy',        protect, verifyPin, buyCinemaTickets);
+router.post('/cinema/buy',        protect, idempotency(), verifyPin, buyCinemaTickets);
 
 // ── Hospitality ───────────────────────────────────────────────────────────────
 router.get('/hotels',           protect, getHotels);
 router.get('/hotels/:id/rooms', protect, getHotelRooms);
-router.post('/hotels/buy',      protect, verifyPin, bookHotelRoom);
+router.post('/hotels/buy',      protect, idempotency(), verifyPin, bookHotelRoom);
 
 // ── General ───────────────────────────────────────────────────────────────────
 router.get('/categories',              protect, getCategories);

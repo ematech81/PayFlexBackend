@@ -2,6 +2,7 @@
 const express = require('express');
 const router = express.Router();
 const { protect } = require('../middleware/auth');
+const idempotency = require('../middleware/idempotency');
 const {
   createBooking,
   getUserBookings,
@@ -24,7 +25,7 @@ router.get('/reference/:reference', protect, getBookingByReference);
 // COLLECTION ROUTES
 // ============================================
 
-router.post('/', protect, createBooking);
+router.post('/', protect, idempotency(), createBooking);
 router.get('/', protect, getUserBookings);
 
 // ============================================

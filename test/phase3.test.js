@@ -193,3 +193,34 @@ test('E13 wrong PIN, pending transactions and leftover balance all block deletio
   const entry = await LedgerEntry.findOne({ userId: c._id, kind: 'account_closure' });
   assert.equal(entry.amount, 1500);
 });
+
+test('E13 deletion removes the Cloudinary profile photo, best effort (an outage never blocks deletion)', async () => {
+  const cloudPath = require.resolve('../config/cloudinary');
+  const saved = require.cache[cloudPath];
+  const savedEnv = { n: process.env.CLOUDINARY_CLOUD_NAME, s: process.env.CLOUDINARY_API_SECRET };
+  const destroyed = [];
+  let fail = false;
+  require.cache[cloudPath] = { id: cloudPath, filename: cloudPath, loaded: true,
+    exports: { uploader: { destroy: async (id) => { if (fail) throw new Error('cloudinary down'); destroyed.push(id); return { result: 'ok' }; } } } };
+  process.env.CLOUDINARY_CLOUD_NAME = 'test-cloud'; process.env.CLOUDINARY_API_SECRET = 'test-secret';
+  try {
+    const a = await makeUser();
+    await User.updateOne({ _id: a._id }, { profileImage: 'https://res.cloudinary.com/x/photo.jpg' });
+    assert.equal((await del(a)).statusCode, 200);
+    assert.deepEqual(destroyed, [`payflex/profile_photos/user_${a._id}`]);
+
+    const b = await makeUser(); // no photo → no Cloudinary call
+    assert.equal((await del(b)).statusCode, 200);
+    assert.equal(destroyed.length, 1);
+
+    fail = true;
+    const c = await makeUser();
+    await User.updateOne({ _id: c._id }, { profileImage: 'https://res.cloudinary.com/x/other.jpg' });
+    assert.equal((await del(c)).statusCode, 200, 'Cloudinary failure must not block deletion');
+    assert.equal((await User.findById(c._id)).isActive, false);
+  } finally {
+    if (saved) require.cache[cloudPath] = saved; else delete require.cache[cloudPath];
+    if (savedEnv.n === undefined) delete process.env.CLOUDINARY_CLOUD_NAME; else process.env.CLOUDINARY_CLOUD_NAME = savedEnv.n;
+    if (savedEnv.s === undefined) delete process.env.CLOUDINARY_API_SECRET; else process.env.CLOUDINARY_API_SECRET = savedEnv.s;
+  }
+});

@@ -4,7 +4,7 @@
  * Account deletion (Google Play "account deletion" requirement).
  *
  * What is REMOVED / anonymised: name, email, phone, PINs, password hash, devices,
- * push token, profile photo URL, NIN/BVN data, referral identifiers, OTP/reset
+ * push token, profile photo (URL and the Cloudinary file), NIN/BVN data, referral identifiers, OTP/reset
  * codes, and saved passenger profiles. The account is deactivated and can never
  * log in again.
  *
@@ -26,7 +26,23 @@ const walletLedger     = require('./walletLedger');
 
 const OPEN_STATUSES = ['pending', 'processing'];
 
-async function deleteAccount({ userId, acknowledgeBalance = false }) {
+/**
+ * Remove the profile photo FILE from Cloudinary (the DB link is cleared separately).
+ * Best effort: a Cloudinary outage must never block the user's right to delete.
+ */
+async function removeProfilePhoto(userId) {
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_SECRET) return { skipped: true };
+  try {
+    const cloudinary = require('../config/cloudinary');
+    await cloudinary.uploader.destroy(`payflex/profile_photos/user_${userId}`, { invalidate: true });
+    return { ok: true };
+  } catch (err) {
+    console.error('[account-deletion] could not remove profile photo:', err.message);
+    return { ok: false };
+  }
+}
+
+async function deleteAccount({ userId, acknowledgeBalance = false, removePhoto = removeProfilePhoto }) {
   const user = await User.findById(userId).select('+walletBalance');
   if (!user) return { ok: false, code: 'NOT_FOUND', message: 'User not found' };
 
@@ -73,10 +89,11 @@ async function deleteAccount({ userId, acknowledgeBalance = false }) {
     },
   }, { runValidators: false });
 
+  if (user.profileImage) await removePhoto(userId);
   await PassengerProfile.deleteMany({ userId });
   await SupportReport.updateMany({ userId }, { $set: { description: '' } });
 
   return { ok: true };
 }
 
-module.exports = { deleteAccount };
+module.exports = { deleteAccount, removeProfilePhoto };

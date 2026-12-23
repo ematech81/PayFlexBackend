@@ -3,6 +3,7 @@
 const express     = require('express');
 const router      = express.Router();
 const { protect } = require('../middleware/auth');
+const idempotency = require('../middleware/idempotency');
 const verifyPin   = require('../middleware/verifyPin');
 const {
   getPrices,
@@ -27,12 +28,12 @@ router.post('/webhook', handleWebhook);
 // ── Public (auth only) ────────────────────────────────────────────────────────
 router.get('/prices',         protect, getPrices);
 router.post('/validate-name', protect, validateName);
-router.post('/compliance',    protect, checkCompliance);
+router.post('/compliance',    protect, idempotency(), checkCompliance);
 router.post('/validate',      protect, validatePayload);
 router.get('/history',        protect, getHistory);
 
 // ── Registration ──────────────────────────────────────────────────────────────
-router.post('/register/business-name', protect, verifyPin, registerBusinessName);
+router.post('/register/business-name', protect, idempotency(), verifyPin, registerBusinessName);
 router.post('/register/llc',           protect, registerLLC);
 
 // ── Dev / sandbox helpers (blocked in production by the handler itself) ───────
@@ -45,7 +46,7 @@ router.post('/registration/:transactionRef/certificate',    protect, downloadCer
 router.post('/registration/:transactionRef/status-report', protect, downloadStatusReport);
 
 // ── Business validation / search ──────────────────────────────────────────────
-router.post('/search', protect, verifyPin, searchBusiness);
+router.post('/search', protect, idempotency(), verifyPin, searchBusiness);
 
 // ── LLC Registration (Steps 1–6) ──────────────────────────────────────────────
 const {
@@ -71,7 +72,7 @@ router.post('/llc/company',                 protect, createCompany);
 router.post('/llc/shares',                  protect, registerShares);
 router.post('/llc/affiliate',               protect, registerAffiliate);
 router.post('/llc/psc',                     protect, registerPsc);
-router.post('/llc/submit',                  protect, submitRegistration);
+router.post('/llc/submit',                  protect, idempotency(), submitRegistration);
 router.get('/llc/registration/:sessionId',        protect, getLlcSession);
 router.get('/llc/registration/:sessionId/status', protect, getLlcRegistrationStatus);
 router.get('/llc/history',                  protect, getLlcHistory);

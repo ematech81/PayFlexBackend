@@ -3,6 +3,7 @@ const express = require('express');
 const { body, validationResult } = require('express-validator'); // ✅ Added validationResult import
 const router = express.Router();
 const { protect, adminOnly } = require('../middleware/auth');
+const idempotency = require('../middleware/idempotency');
 const {
   verifyNIN,
   searchNINByPhone,
@@ -45,6 +46,7 @@ const validate = (req, res, next) => {
 router.post(
   '/verify-nin',
   protect,
+  idempotency(),
   [
     body('nin')
       .isLength({ min: 11, max: 11 })
@@ -63,6 +65,7 @@ router.post(
 router.post(
   '/nin-by-phone',
   protect,
+  idempotency(),
   [
     body('phone')
       .matches(/^0\d{10}$/)
@@ -84,6 +87,7 @@ router.post(
 router.post(
   '/nin-by-tracking',
   protect,
+  idempotency(),
   [
     body('trackingId')
       .notEmpty()
@@ -109,6 +113,7 @@ router.post(
 router.post(
   '/verify-bvn',
   protect,
+  idempotency(),
   [
     body('bvn')
       .isLength({ min: 11, max: 11 })
@@ -131,6 +136,7 @@ router.post(
 router.post(
   '/bvn-by-phone',
   protect,
+  idempotency(),
   [
     body('phone')
       .matches(/^0\d{10}$/)
