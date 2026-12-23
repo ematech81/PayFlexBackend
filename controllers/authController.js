@@ -83,6 +83,7 @@ function getLastSentFromExpiry(expires) {
 // ---------- SMS Service ----------
 const { sendOtp } = require("../service/smsService");
 const reviewer = require("../util/reviewer");
+const audit = require("../services/audit");
 
 /**
  * Sends OTP via SMS + email.
@@ -118,6 +119,26 @@ async function dispatchOtp(phone, email, otp) {
   smsJob();
   emailJob();
   return {};
+}
+
+// ---------- Brute-force protection ----------
+const MAX_LOGIN_ATTEMPTS = 5;
+const LOGIN_LOCK_MS      = 15 * 60 * 1000;
+const MAX_OTP_ATTEMPTS   = 5;
+const GENERIC_LOGIN_FAIL = "Invalid phone number or PIN";
+
+/** Atomically count a wrong OTP/reset code; at the cap the code is destroyed. */
+async function registerOtpFailure(userId) {
+  const u = await User.findOneAndUpdate({ _id: userId }, { $inc: { otpFailCount: 1 } }, { new: true }).select("+otpFailCount");
+  const count = u?.otpFailCount || 0;
+  if (count >= MAX_OTP_ATTEMPTS) {
+    await User.updateOne({ _id: userId }, {
+      $set:   { otpFailCount: 0 },
+      $unset: { phoneOTP: "", phoneOTPExpires: "", resetCode: "", resetCodeExpires: "" },
+    });
+    return { locked: true };
+  }
+  return { locked: false, left: MAX_OTP_ATTEMPTS - count };
 }
 
 // ---------- Main Controller ----------
@@ -298,6 +319,11 @@ exports.verifyPhoneOtpPublic = async (req, res, next) => {
     const isValidOTP = await bcrypt.compare(String(otp.trim()).toUpperCase(), pending.otpHash);
     if (!isValidOTP) {
       console.log(`❌ Invalid OTP attempt for ${maskPhone(normalizedPhone)}`);
+      const bumped = await PendingRegistration.findOneAndUpdate({ _id: pending._id }, { $inc: { otpFailCount: 1 } }, { new: true });
+      if ((bumped?.otpFailCount || 0) >= MAX_OTP_ATTEMPTS) {
+        await PendingRegistration.deleteOne({ _id: pending._id });
+        return res.status(429).json({ success: false, message: "Too many incorrect codes. Please register again to get a new code." });
+      }
       return res.status(400).json({ success: false, message: "Invalid verification code. Please try again." });
     }
 
@@ -454,13 +480,22 @@ exports.login = async (req, res, next) => {
 
     // Step 3: Find user with PIN and devices
     const user = await User.findOne({ phone: normalizedPhone })
-      .select("+pinHash +devices +phoneOTP +phoneOTPExpires");
+      .select("+pinHash +devices +phoneOTP +phoneOTPExpires +loginLockedUntil");
 
     if (!user) {
       console.log(`❌ User not found: ${maskPhone(normalizedPhone)}`);
-      return res.status(404).json({
+      audit.record({ event: "login_failed", ip: req.ip, meta: { reason: "unknown_phone" } });
+      // Same status and message as a wrong PIN, so attackers can't tell which phones exist.
+      return res.status(401).json({ success: false, message: GENERIC_LOGIN_FAIL });
+    }
+
+    // Step 3b: Account temporarily locked after too many wrong PINs
+    if (user.loginLockedUntil && user.loginLockedUntil > new Date()) {
+      const mins = Math.ceil((user.loginLockedUntil - Date.now()) / 60000);
+      audit.record({ event: "login_blocked_locked", userId: user._id, ip: req.ip });
+      return res.status(429).json({
         success: false,
-        message: "Invalid phone number or PIN",
+        message: `Too many wrong PIN attempts. Try again in ${mins} minute${mins !== 1 ? "s" : ""}.`,
       });
     }
 
@@ -477,10 +512,24 @@ exports.login = async (req, res, next) => {
     const isMatch = await bcrypt.compare(String(pin), user.pinHash);
     if (!isMatch) {
       console.log(`❌ Invalid PIN for ${maskPhone(normalizedPhone)}`);
-      return res.status(401).json({
-        success: false,
-        message: "Invalid PIN",
-      });
+      const after = await User.findOneAndUpdate({ _id: user._id }, { $inc: { loginFailCount: 1 } }, { new: true }).select("+loginFailCount");
+      if ((after?.loginFailCount || 0) >= MAX_LOGIN_ATTEMPTS) {
+        await User.updateOne({ _id: user._id }, { $set: { loginFailCount: 0, loginLockedUntil: new Date(Date.now() + LOGIN_LOCK_MS) } });
+        audit.record({ event: "login_locked", userId: user._id, ip: req.ip });
+        return res.status(429).json({
+          success: false,
+          message: "Too many wrong PIN attempts. Your account is locked for 15 minutes.",
+        });
+      }
+      audit.record({ event: "login_failed", userId: user._id, ip: req.ip, meta: { reason: "wrong_pin" } });
+      return res.status(401).json({ success: false, message: GENERIC_LOGIN_FAIL });
+    }
+
+    // Correct PIN: clear any failure count / lock
+    if (user.loginLockedUntil) {
+      await User.updateOne({ _id: user._id }, { $set: { loginFailCount: 0 }, $unset: { loginLockedUntil: "" } });
+    } else {
+      await User.updateOne({ _id: user._id, loginFailCount: { $gt: 0 } }, { $set: { loginFailCount: 0 } });
     }
 
     // Step 6: Check if phone is verified
@@ -509,6 +558,7 @@ exports.login = async (req, res, next) => {
       const expiresAt = new Date(Date.now() + OTP_EXP_MIN * 60 * 1000);
 
       user.phoneOTP = otpHash;
+      user.otpFailCount = 0;
       user.phoneOTPExpires = expiresAt;
       await user.save();
 
@@ -531,6 +581,7 @@ exports.login = async (req, res, next) => {
     const token = signToken(user);
 
     console.log(`✅ Login successful for ${maskPhone(normalizedPhone)}`);
+    audit.record({ event: "login_success", userId: user._id, ip: req.ip });
 
     return res.status(200).json({
       success: true,
@@ -626,6 +677,7 @@ exports.verifyDeviceOtp = async (req, res, next) => {
       }
       user.lastLogin = new Date();
       await user.save();
+      audit.record({ event: "reviewer_login", userId: user._id, ip: req.ip });
       const token = signToken(user);
       return res.status(200).json({
         success: true,
@@ -676,6 +728,15 @@ exports.verifyDeviceOtp = async (req, res, next) => {
 
     if (!isValidOTP) {
       console.log(`❌ Invalid device OTP for ${maskPhone(normalizedPhone)}`);
+      const f = await registerOtpFailure(user._id);
+      audit.record({ event: "device_otp_failed", userId: user._id, ip: req.ip, meta: { locked: f.locked } });
+      if (f.locked) {
+        return res.status(429).json({
+          success: false,
+          message: "Too many incorrect codes. Please log in again to get a new code.",
+          shouldRetryLogin: true,
+        });
+      }
       return res.status(400).json({
         success: false,
         message: "Invalid verification code",
@@ -805,6 +866,7 @@ exports.resendDeviceOtp = async (req, res, next) => {
     const expiresAt = new Date(Date.now() + OTP_EXP_MIN * 60 * 1000);
 
     user.phoneOTP = otpHash;
+    user.otpFailCount = 0;
     user.phoneOTPExpires = expiresAt;
     await user.save();
 
@@ -873,12 +935,7 @@ exports.setPin = async (req, res, next) => {
     user.pinHash = String(pin);
     await user.save();
 
-    console.log(
-      "Login PIN set successfully for phone:",
-      user.phone,
-      "pinHash:",
-      user.pinHash
-    );
+    console.log("Login PIN set successfully for userId:", userId);
 
     // ✅ Success response
     res.status(200).json({
@@ -912,7 +969,7 @@ exports.verifyLoginPin = async (req, res) => {
 
     const user = await User.findOne({ phone });
     if (!user || !user.pinHash) {
-      console.log("User or pinHash not found for phone:", phone);
+      console.log("User or pinHash not found for forgot-PIN request");
       return res
         .status(403)
         .json({ message: "Invalid phone number or PIN not set" });
@@ -1006,6 +1063,8 @@ exports.changeLoginPin = async (req, res) => {
 
     console.log('✅ Login PIN changed successfully for user:', userId);
 
+    audit.record({ event: 'pin_changed', userId: req.user ? (req.user._id || req.user.id) : undefined, ip: req.ip, meta: { kind: 'login' } });
+
     res.json({
       success: true,
       message: 'Login PIN changed successfully',
@@ -1065,11 +1124,7 @@ exports.setTransactionPin = async (req, res) => {
 
     // ✅ FIX: Verify the PIN was actually saved by querying with explicit inclusion
     const updatedUser = await User.findById(userId).select('+transactionPinHash');
-    console.log('🔐 After setting PIN - user:', {
-      userId: updatedUser._id,
-      hasTransactionPinHash: !!updatedUser.transactionPinHash,
-      transactionPinHash: updatedUser.transactionPinHash ? '***' : 'null' // Don't log actual hash
-    });
+    console.log('🔐 Transaction PIN stored for userId:', String(updatedUser._id));
 
     console.log('✅ Transaction PIN set for user:', userId);
 
@@ -1099,7 +1154,8 @@ exports.forgotLoginPin = async (req, res) => {
   if (!user) return res.status(404).json({ success: false, message: "User not found" });
 
   const code = generateAlphanumericOTP();
-  user.resetCode = code;
+  user.resetCode = await bcrypt.hash(String(code), 8);
+  user.otpFailCount = 0;
   user.resetCodeExpires = new Date(Date.now() + 10 * 60 * 1000);
   await user.save();
 
@@ -1124,7 +1180,9 @@ exports.verifyResetCode = async (req, res) => {
     return res.status(400).json({ success: false, message: "Invalid or expired code" });
   }
 
-  if (!user.resetCode || user.resetCode !== submittedCode) {
+  const codeOk = !!user.resetCode && await bcrypt.compare(submittedCode, user.resetCode);
+  if (!codeOk) {
+    if (user.resetCode) await registerOtpFailure(user._id);
     return res.status(400).json({ success: false, message: "Invalid or expired code" });
   }
 
@@ -1162,6 +1220,8 @@ exports.setPinAfterReset = async (req, res) => {
   user.requirePinOnOpen = true;
   await user.save();
 
+  audit.record({ event: 'pin_changed', userId: req.user ? (req.user._id || req.user.id) : undefined, ip: req.ip, meta: { kind: 'login_reset' } });
+
   res.json({ success: true, message: "PIN updated successfully" });
 };
 
@@ -1192,6 +1252,7 @@ exports.resetTransactionPin = async (req, res) => {
     user.phoneOTP = undefined;
     user.phoneOTPExpires = undefined;
     await user.save();
+    audit.record({ event: 'pin_changed', userId: req.user ? (req.user._id || req.user.id) : undefined, ip: req.ip, meta: { kind: 'transaction_reset' } });
     res.status(200).json({ success: true, message: "Transaction PIN reset successfully" });
   } catch (error) {
     res.status(500).json({ message: "Server error", error: error.message });
@@ -1217,6 +1278,7 @@ exports.resetLoginPin = async (req, res) => {
     user.phoneOTP = undefined;
     user.phoneOTPExpires = undefined;
     await user.save();
+    audit.record({ event: 'pin_changed', userId: req.user ? (req.user._id || req.user.id) : undefined, ip: req.ip, meta: { kind: 'login_reset' } });
     res.status(200).json({ success: true, message: "Login PIN reset successfully" });
   } catch (error) {
     res.status(500).json({ message: "Server error", error: error.message });
@@ -1290,6 +1352,8 @@ exports.changeTransactionPin = async (req, res, next) => {
     user.transactionPinHash = String(newPin);
     await user.save();
 
+    audit.record({ event: 'pin_changed', userId: req.user ? (req.user._id || req.user.id) : undefined, ip: req.ip, meta: { kind: 'transaction' } });
+
     return res.json({ success: true, message: 'Transaction PIN changed successfully' });
   } catch (error) {
     next(error);
@@ -1323,6 +1387,7 @@ exports.deleteAccount = async (req, res, next) => {
       });
     }
 
+    audit.record({ event: 'account_deleted', userId, ip: req.ip, meta: { acknowledgedBalance: acknowledgeBalance === true } });
     return res.json({ success: true, message: 'Account deleted successfully' });
   } catch (error) {
     next(error);
@@ -1406,6 +1471,7 @@ exports.addTestFunds = async (req, res, next) => {
       reference: `test_${Date.now()}_${require('crypto').randomBytes(4).toString('hex')}`,
     });
 
+    audit.record({ event: 'test_funds', userId: req.user._id || req.user.id, ip: req.ip, amount: n });
     console.log(`✅ [test-funds] Added ₦${n} to ${maskPhone(req.user.phone)}`);
 
     return res.status(200).json({
@@ -1437,12 +1503,7 @@ exports.me = async (req, res, next) => {
     }
 
     // Log for debugging
-    console.log('📡 /me endpoint - Fresh DB query:', {
-      userId: u._id,
-      hasTransactionPinHash: !!u.transactionPinHash,
-      transactionPinHash: u.transactionPinHash, // This will now show the actual value
-      walletBalance: u.walletBalance
-    });
+    console.log('📡 /me endpoint - userId:', String(u._id));
     
     // Return fresh data with PIN status
     res.json({

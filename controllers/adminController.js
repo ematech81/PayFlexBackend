@@ -4,6 +4,7 @@ const mongoose   = require('mongoose');
 const User        = require('../models/user');
 const Transaction = require('../models/transaction');
 const walletLedger = require('../services/walletLedger');
+const audit = require('../services/audit');
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
 
@@ -143,6 +144,7 @@ exports.refundTransaction = async (req, res, next) => {
 
     await tx.save({ session });
     await session.commitTransaction();
+    audit.record({ event: 'admin_refund', userId: user._id, ip: req.ip, reference: tx.reference, amount: tx.amount, meta: { by: String(req.user._id || req.user.id) } });
 
     res.json({
       success: true,

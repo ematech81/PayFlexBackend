@@ -5,6 +5,8 @@ const User = require('../models/user');
 const Transaction = require('../models/transaction');
 const mongoose = require('mongoose');
 const walletLedger = require('../services/walletLedger');
+const limits = require('../services/limits');
+const audit = require('../services/audit');
 
 // ============================================
 // USER & PIN VERIFICATION
@@ -69,35 +71,27 @@ const validateWalletBalance = (user, amount) => {
  */
 const deductWalletBalance = async (user, amount, session = null, meta = null) => {
   const n = Number(amount);
+  const kind = (meta && meta.kind) || 'purchase';
+  // EVERY debit leaves a ledger row (same session as the balance change). Callers
+  // that don't pass a reference get a unique one, so history is always complete.
+  const reference = (meta && meta.reference) || `debit_${new mongoose.Types.ObjectId()}`;
 
-  // With a reference the debit is also written to the ledger (same session), so the
-  // balance change and its audit row commit together. See services/walletLedger.js.
-  if (meta && meta.reference) {
-    const { balanceAfter } = await walletLedger.debit({
-      userId: user._id, amount: n, kind: meta.kind || 'purchase', reference: meta.reference, session,
-    });
-    user.walletBalance = balanceAfter; // keep in-memory object in sync
-    return balanceAfter;
+  if (kind === 'purchase') {
+    try {
+      await limits.assertPurchaseAllowed({ userId: user._id, amount: n, session });
+    } catch (err) {
+      if (err.code === 'LIMIT_EXCEEDED') {
+        audit.record({ event: 'limit_rejected', userId: user._id, amount: n, meta: { limit: err.limit } });
+      }
+      throw err;
+    }
   }
 
-  const opts = { new: true, select: '+walletBalance' };
-  if (session) opts.session = session;
-
-  const updated = await User.findOneAndUpdate(
-    { _id: user._id, walletBalance: { $gte: n } },
-    { $inc: { walletBalance: -n } },
-    opts
-  );
-
-  if (!updated) {
-    throw new Error(
-      `Insufficient wallet balance. Required: ₦${n.toLocaleString()}, Available: ₦${(user.walletBalance || 0).toLocaleString()}`
-    );
-  }
-
-  user.walletBalance = updated.walletBalance; // keep in-memory object in sync
-  console.log(`✅ Wallet deducted: ₦${n} | New balance: ₦${user.walletBalance}`);
-  return user.walletBalance;
+  const { balanceAfter } = await walletLedger.debit({
+    userId: user._id, amount: n, kind, reference, session,
+  });
+  user.walletBalance = balanceAfter; // keep in-memory object in sync
+  return balanceAfter;
 };
 
 /**
@@ -119,18 +113,12 @@ const refundWalletBalance = async (user, amount, session = null, meta = null) =>
     user.walletBalance = r.balanceAfter;
     return r.balanceAfter;
   }
-  const opts = { new: true, select: '+walletBalance' };
-  if (session) opts.session = session;
-
-  const updated = await User.findOneAndUpdate(
-    { _id: user._id },
-    { $inc: { walletBalance: n } },
-    opts
-  );
-
-  if (!updated) throw new Error('User not found during wallet refund');
-
-  user.walletBalance = updated.walletBalance;
+  // No reference supplied: still leave a ledger row (unique reference, so it always applies).
+  const { balanceAfter } = await walletLedger.credit({
+    userId: user._id, amount: n, kind: (meta && meta.kind) || 'refund',
+    reference: `refund_${new mongoose.Types.ObjectId()}`, session,
+  });
+  user.walletBalance = balanceAfter;
   console.log(`✅ Wallet refunded: ₦${n} | New balance: ₦${user.walletBalance}`);
   return user.walletBalance;
 };
@@ -320,7 +308,7 @@ const processVTPassPayment = async ({
       if (subscription_type) payload.subscription_type = subscription_type;
       if (quantity) payload.quantity = quantity;
 
-      console.log('📤 VTPass payload:', payload);
+      console.log('📤 VTPass request:', { request_id: payload.request_id, serviceID: payload.serviceID });
 
       // Call VTPass API
       const response = await vtpassApi.post('/pay', payload);

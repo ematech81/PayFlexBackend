@@ -16,6 +16,7 @@ const crypto   = require('crypto');
 const mongoose = require('mongoose');
 const Transaction = require('../models/transaction');
 const User        = require('../models/user');
+const limits = require('../services/limits');
 const { verifyKoraSignature, settleTopup } = require('../services/walletFunding');
 
 const KORA_BASE = 'https://api.korapay.com/merchant/api/v1';
@@ -43,6 +44,16 @@ exports.initializePayment = async (req, res) => {
     if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
     if (!user.email) {
       return res.status(400).json({ success: false, message: 'An email address is required to process card payments. Please add one to your profile.' });
+    }
+
+    try {
+      limits.assertFundingAllowed({ amount: Number(amount), currentBalance: user.walletBalance || 0 });
+    } catch (limitErr) {
+      if (limitErr.code === 'LIMIT_EXCEEDED') {
+        require('../services/audit').record({ event: 'limit_rejected', userId, amount: Number(amount), meta: { limit: limitErr.limit } });
+        return res.status(limitErr.httpStatus || 400).json({ success: false, message: limitErr.message });
+      }
+      throw limitErr;
     }
 
     const reference = `PF_TOPUP_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;

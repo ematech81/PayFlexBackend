@@ -84,7 +84,7 @@ const verifyUserAndPin = async (req, pin) => {
  * Does NOT touch DB or wallets — callers own transaction lifecycle.
  */
 const _callVtpass = async (payload) => {
-  console.log('✅ VTpass Payload:', { ...payload, amount: payload.amount });
+  console.log('✅ VTpass request:', { request_id: payload.request_id, serviceID: payload.serviceID, amount: payload.amount });
   const response = await vtpassApi.post('/pay', payload);
   console.log('✅ VTpass Response code:', response.data?.code);
 
@@ -239,6 +239,9 @@ const buyAirtime = async (req, res) => {
       await session.abortTransaction();
       if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
         return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
+      if (dbErr && dbErr.code === 'LIMIT_EXCEEDED') {
+        return res.status(dbErr.httpStatus || 400).json({ success: false, message: dbErr.message });
       }
       console.error('[paymentController] buyAirtime DB phase failed:', dbErr.message);
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
@@ -427,6 +430,9 @@ const buyDataBundle = async (req, res) => {
       await session.abortTransaction();
       if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
         return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
+      if (dbErr && dbErr.code === 'LIMIT_EXCEEDED') {
+        return res.status(dbErr.httpStatus || 400).json({ success: false, message: dbErr.message });
       }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
@@ -621,6 +627,9 @@ const payElectricityBill = async (req, res) => {
       await session.abortTransaction();
       if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
         return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
+      if (dbErr && dbErr.code === 'LIMIT_EXCEEDED') {
+        return res.status(dbErr.httpStatus || 400).json({ success: false, message: dbErr.message });
       }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {
@@ -861,6 +870,9 @@ const _subscribeTVHelper = async (req, res, subscriptionType) => {
       await session.abortTransaction();
       if (dbErr && dbErr.code === 'INSUFFICIENT_FUNDS') {
         return res.status(400).json({ success: false, message: 'Insufficient wallet balance.' });
+      }
+      if (dbErr && dbErr.code === 'LIMIT_EXCEEDED') {
+        return res.status(dbErr.httpStatus || 400).json({ success: false, message: dbErr.message });
       }
       return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
     } finally {

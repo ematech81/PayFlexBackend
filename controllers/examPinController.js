@@ -271,6 +271,9 @@ const purchase = async (req, res) => {
     await session.commitTransaction();
   } catch (dbErr) {
     await session.abortTransaction();
+    if (dbErr && (dbErr.code === 'LIMIT_EXCEEDED' || dbErr.code === 'INSUFFICIENT_FUNDS')) {
+      return res.status(dbErr.httpStatus || 400).json({ success: false, message: dbErr.message });
+    }
     console.error('[examPinController] DB phase failed:', dbErr.message);
     return res.status(500).json({ success: false, message: 'Could not initiate transaction. Please try again.' });
   } finally {

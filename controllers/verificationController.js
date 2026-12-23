@@ -205,7 +205,7 @@ const verifyNIN = async (req, res) => {
 
     console.log('=== NIN VERIFICATION ===');
     console.log('User ID:', userId);
-    console.log('NIN:', nin);
+    console.log('NIN lookup requested');
 
     if (!nin || !/^\d{11}$/.test(nin)) {
       return res.status(400).json({
@@ -234,7 +234,7 @@ const verifyNIN = async (req, res) => {
       consent: true,
     });
 
-    console.log('✅ NIN API Response:', response.data);
+    console.log('✅ NIN API responded, status:', response.status);
 
     if (response.data.status === 'success') {
       await processSuccessfulVerification(user, transaction, response.data, 'NIN');
@@ -276,7 +276,7 @@ const searchNINByPhone = async (req, res) => {
 
     console.log('=== NIN PHONE SEARCH ===');
     console.log('User ID:', userId);
-    console.log('Phone:', phone);
+    console.log('Phone search requested');
 
     // Validate inputs
     if (!phone || !/^0\d{10}$/.test(phone)) {
@@ -313,7 +313,7 @@ const searchNINByPhone = async (req, res) => {
       consent: true,
     });
 
-    console.log('✅ NIN Phone Search Response:', response.data);
+    console.log('✅ NIN phone search responded, status:', response.status);
 
     if (response.data.status === 'success') {
       await processSuccessfulVerification(user, transaction, response.data, 'NIN');
@@ -427,7 +427,7 @@ const verifyBVN = async (req, res) => {
 
     console.log('=== BVN VERIFICATION ===');
     console.log('User ID:', userId);
-    console.log('BVN:', bvn);
+    console.log('BVN lookup requested');
 
     // Validate inputs
     if (!bvn || !/^\d{11}$/.test(bvn)) {
@@ -464,7 +464,7 @@ const verifyBVN = async (req, res) => {
       consent: true,
     });
 
-    console.log('✅ BVN API Response:', response.data);
+    console.log('✅ BVN API responded, status:', response.status);
 
     if (response.data.status === 'success') {
       await processSuccessfulVerification(user, transaction, response.data, 'BVN');
@@ -506,7 +506,7 @@ const searchBVNByPhone = async (req, res) => {
 
     console.log('=== BVN PHONE SEARCH ===');
     console.log('User ID:', userId);
-    console.log('Phone:', phone);
+    console.log('Phone search requested');
 
     // Validate inputs
     if (!phone || !/^0\d{10}$/.test(phone)) {
@@ -543,7 +543,7 @@ const searchBVNByPhone = async (req, res) => {
       consent: true,
     });
 
-    console.log('✅ BVN Phone Search Response:', response.data);
+    console.log('✅ BVN phone search responded, status:', response.status);
 
     if (response.data.status === 'success') {
       await processSuccessfulVerification(user, transaction, response.data, 'BVN');

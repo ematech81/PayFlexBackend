@@ -48,7 +48,7 @@ const savePassengerProfiles = async (userId, passengers) => {
           ...profileData,
           timesUsed: (userProfiles.profiles[existingProfileIndex].timesUsed || 0) + 1,
         };
-        console.log(`✅ Updated profile for ${passenger.phone}`);
+        console.log('✅ Updated passenger profile');
       } else {
         // Add new profile (max 10 profiles per user)
         if (userProfiles.profiles.length >= 10) {
@@ -62,7 +62,7 @@ const savePassengerProfiles = async (userId, passengers) => {
           ...profileData, 
           timesUsed: 1 
         });
-        console.log(`✅ Added new profile for ${passenger.phone}`);
+        console.log('✅ Added new passenger profile');
       }
     }
 
@@ -99,7 +99,7 @@ const searchPassengerByPhone = async (userId, phone) => {
       return null;
     }
 
-    console.log(`✅ Found profile for ${phone}`);
+    console.log('✅ Found passenger profile');
     return profile;
 
   } catch (error) {

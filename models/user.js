@@ -59,6 +59,13 @@ const userSchema = new mongoose.Schema(
     lastLogin: { type: Date },
     isActive: { type: Boolean, default: true },
 
+    // Brute-force protection (all hidden from normal queries)
+    loginFailCount:    { type: Number, default: 0, select: false },
+    loginLockedUntil:  { type: Date, select: false },
+    otpFailCount:      { type: Number, default: 0, select: false },
+    txPinFailCount:    { type: Number, default: 0, select: false },
+    txPinLockedUntil:  { type: Date, select: false },
+
     // When the user accepted the Terms of Service + Privacy Policy at sign-up
     consentAt: { type: Date },
 

@@ -54,7 +54,7 @@ after(async () => {
 });
 
 beforeEach(async () => {
-  await Promise.all([User, Transaction, LedgerEntry, IdempotencyKey, DataPlan].map((m) => m.deleteMany({})));
+  await Promise.all([User, Transaction, LedgerEntry, IdempotencyKey, DataPlan].map((m) => m.collection.deleteMany({})));
   payStack.__setFetchChargeForTests(null);
 });
 

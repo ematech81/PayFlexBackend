@@ -267,7 +267,7 @@ const createCompany = async (req, res) => {
       companyAddress,
       objectsOfMem: cleanObjects,
     };
-    console.log('[cac-llc] createCompany VAS payload (full):', JSON.stringify(createPayload, null, 2));
+    console.log('[cac-llc] createCompany VAS request sent. Fields:', Object.keys(createPayload).join(','));
 
     const vasResult = await cacLlcVas.createCompany(createPayload);
 

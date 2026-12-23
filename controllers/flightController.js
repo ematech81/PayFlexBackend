@@ -1129,7 +1129,7 @@ exports.searchPassengerByPhone = async (req, res) => {
       });
     }
 
-    console.log('🔍 Searching passenger profile by phone:', phone);
+    console.log('🔍 Searching passenger profile by phone');
 
     const profile = await searchPassenger(userId, phone);
 

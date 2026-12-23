@@ -37,5 +37,12 @@ ledgerEntrySchema.index(
   { unique: true, partialFilterExpression: { reference: { $type: 'string' } } }
 );
 
+// Append-only: ledger rows can be created, never changed or removed through Mongoose.
+const _blocked = () => { throw new Error('LedgerEntry is append-only.'); };
+['updateOne', 'updateMany', 'findOneAndUpdate', 'findOneAndReplace', 'replaceOne',
+ 'deleteOne', 'deleteMany', 'findOneAndDelete', 'findOneAndRemove'].forEach((op) =>
+  ledgerEntrySchema.pre(op, _blocked));
+ledgerEntrySchema.pre('save', function () { if (!this.isNew) _blocked(); });
+
 module.exports =
   mongoose.models.LedgerEntry || mongoose.model('LedgerEntry', ledgerEntrySchema);

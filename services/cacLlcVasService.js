@@ -100,7 +100,7 @@ async function _post(path, body = {}) {
  */
 async function reserveName({ proposedName, companyTypes }) {
   const payload = { proposedName, companyTypes };
-  console.log('[cac-llc] reserveName payload:', JSON.stringify(payload));
+  console.log('[cac-llc] reserveName request sent');
   return _post('/api/vas/llc/name-reservation', payload);
 }
 

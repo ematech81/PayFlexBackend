@@ -25,6 +25,7 @@ const bookingRoutes = require('./routes/BookingRoutes');
 const startServer = async () => {
   try {
     // 1️⃣ Validate configs before accepting traffic
+    require('./util/validateEnv').assertAuthEnv();
     vtuAfricaService.validateStartup();
     pricingService.logStartup();
 
@@ -78,7 +79,9 @@ const startServer = async () => {
     );
 
     app.use(helmet());
-    app.use(morgan("dev"));
+    // Request log: method, PATH ONLY (never the query string), status, time — no bodies, no headers.
+    morgan.token("safe-path", (req) => String(req.originalUrl || req.url || "").split("?")[0]);
+    app.use(morgan(":method :safe-path :status :response-time ms"));
 
     // 5️⃣ Static folder
     app.use("/uploads", express.static(path.join(__dirname, "uploads")));

@@ -50,7 +50,7 @@ const protect = async (req, res, next) => {
       // Attach user to request object
       req.user = user;
       
-      console.log(`✅ User authenticated: ${user.email}`);
+      // (no per-request identity logging — keeps emails out of logs)
       
       // Designated reviewer account may never move money (no-op for everyone else)
       return reviewerGuard(req, res, next);
@@ -103,7 +103,7 @@ const adminOnly = (req, res, next) => {
 
     // Check if user has admin role (roles is an array)
     if (!req.user.roles?.includes('admin')) {
-      console.warn(`⚠️ Non-admin user attempted to access admin route: ${req.user.email}`);
+      console.warn(`⚠️ Non-admin user attempted to access admin route: ${req.user._id}`);
       
       return res.status(403).json({
         success: false,
@@ -111,7 +111,7 @@ const adminOnly = (req, res, next) => {
       });
     }
 
-    console.log(`✅ Admin access granted: ${req.user.email}`);
+    
     
     // User is admin, proceed to next middleware/controller
     next();
@@ -139,7 +139,7 @@ const superAdminOnly = (req, res, next) => {
     }
 
     if (!req.user.roles?.includes('superadmin')) {
-      console.warn(`⚠️ Non-super-admin user attempted to access super admin route: ${req.user.email}`);
+      console.warn(`⚠️ Non-super-admin user attempted to access super admin route: ${req.user._id}`);
       
       return res.status(403).json({
         success: false,
@@ -147,7 +147,7 @@ const superAdminOnly = (req, res, next) => {
       });
     }
 
-    console.log(`✅ Super admin access granted: ${req.user.email}`);
+    
     next();
   } catch (error) {
     console.error('❌ Super admin middleware error:', error.message);

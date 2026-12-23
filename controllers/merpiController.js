@@ -111,7 +111,7 @@ async function buyTicket({ req, res, type, merpiPath, extraValidate }) {
       }
     }
 
-    console.log(`[merpi] ${type} request payload:`, JSON.stringify({ ...ticketData, reference }));
+    console.log(`[merpi] ${type} request sent, ref ${reference}`);
     const merpiRes = await merpi.post(merpiPath, { ...ticketData, reference });
     const data = merpiRes.data;
 
@@ -367,7 +367,7 @@ const buyExperienceTickets = async (req, res) => {
   let data, lastErr;
   for (const path of eventBuyPaths) {
     try {
-      console.log('[merpi] event_ticket buy payload:', JSON.stringify({ path, ...buyPayload }));
+      console.log('[merpi] event_ticket buy request sent:', path);
       const res2 = await merpi.post(path, buyPayload);
       data = res2.data;
       console.log('[merpi] event_ticket buy response:', JSON.stringify(data));
@@ -561,7 +561,7 @@ const buyCinemaTickets = async (req, res) => {
       },
     };
 
-    console.log('[merpi] cinema_ticket hold payload:', JSON.stringify(holdPayload));
+    console.log('[merpi] cinema_ticket hold request sent');
     const { data } = await merpi.post('/v1/merpi/validate', holdPayload);
     console.log('[merpi] cinema_ticket hold response:', JSON.stringify(data));
     reservationIds = data.data.reservations.map((r) => r.reservation_id);
@@ -605,7 +605,7 @@ const buyCinemaTickets = async (req, res) => {
     let lastErr;
     for (const path of cinemaBuyPaths) {
       try {
-        console.log('[merpi] cinema_ticket buy payload:', JSON.stringify({ path, ...buyPayload }));
+        console.log('[merpi] cinema_ticket buy request sent:', path);
         const res2 = await merpi.post(path, buyPayload);
         data = res2.data;
         console.log('[merpi] cinema_ticket buy response:', JSON.stringify(data));
@@ -748,7 +748,7 @@ const bookHotelRoom = async (req, res) => {
   let data, lastErr;
   for (const path of ['/v2/merpi/hotels/buy', '/v2/merpi/hotels/book']) {
     try {
-      console.log('[merpi] hotel_booking payload:', JSON.stringify({ path, ...bookingPayload }));
+      console.log('[merpi] hotel_booking request sent:', path);
       const res2 = await merpi.post(path, bookingPayload);
       data = res2.data;
       console.log('[merpi] hotel_booking response:', JSON.stringify(data));

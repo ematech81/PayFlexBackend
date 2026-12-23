@@ -45,7 +45,7 @@ const handleWebhook = async (req, res) => {
 
   const ref = payload?.ref || payload?.Ref || payload?.reference;
   if (!ref) {
-    console.warn('[vtuAfricaWebhook] Payload missing ref — ignoring:', JSON.stringify(payload));
+    console.warn('[vtuAfricaWebhook] Payload missing ref — ignoring. Keys:', Object.keys(payload || {}).join(','));
     return;
   }
 
