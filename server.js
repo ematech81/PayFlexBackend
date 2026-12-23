@@ -1,4 +1,5 @@
 require("dotenv").config();
+const { requireFeature, flags: featureFlags } = require('./middleware/featureFlags');
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -111,10 +112,14 @@ const startServer = async () => {
     app.use('/api/cac', require('./routes/cacRoutes'));
 
     // Bank transfers — KoraPay disbursement
-    app.use('/api/transfers', require('./routes/transferRoutes'));
+    app.use('/api/transfers', requireFeature('transfers'), require('./routes/transferRoutes'));
 
     // Bank transfers — VTU Africa (active fallback while KoraPay docs are pending)
-    app.use('/api/vtransfers', require('./routes/vtuTransferRoutes'));
+    app.use('/api/vtransfers', requireFeature('transfers'), require('./routes/vtuTransferRoutes'));
+
+    // Support tickets ("Report a problem") + public feature flags for the app
+    app.use('/api/support', require('./routes/supportRoutes'));
+    app.get('/api/app-config', (req, res) => res.json({ success: true, features: featureFlags() }));
 
     // MERPI / Syticks — bus tickets, events, cinema
     app.use('/api/merpi', require('./routes/merpiRoutes'));
