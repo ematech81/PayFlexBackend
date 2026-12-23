@@ -25,7 +25,7 @@ const bookingRoutes = require('./routes/BookingRoutes');
 const startServer = async () => {
   try {
     // 1️⃣ Validate configs before accepting traffic
-    require('./util/validateEnv').assertAuthEnv();
+    require('./util/validateEnv').assertEnv();
     vtuAfricaService.validateStartup();
     pricingService.logStartup();
 
