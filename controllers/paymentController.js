@@ -328,12 +328,11 @@ const getDataPlans = async (req, res) => {
       let variations   = response.data?.content?.varations || response.data?.content?.variations || [];
       variations       = variations.filter(v => !['glo-wtf-25','glo-wtf-50','glo-wtf-100','Glo-opera-25','Glo-opera-50','Glo-opera-100','mtn-xtratalk-300'].includes(v.variation_code));
 
-      const catalogData = pricingService.getCatalog().data;
+      // Single source of truth: pricingService (includes the ₦5 airtime/data surcharge cap).
       const plans = variations.map(v => {
         const vtpassCost = parseFloat(v.variation_amount || 0);
-        const rawMargin  = Math.round(vtpassCost * parseFloat(catalogData.markup));
-        const margin     = Math.max(rawMargin, catalogData.minMargin);
-        return { ...v, variation_amount: vtpassCost, userPays: vtpassCost + margin, convenienceFee: margin };
+        const pricing    = pricingService.getDataPrice({ vtpassCost, forSomeoneElse: false });
+        return { ...v, variation_amount: vtpassCost, userPays: pricing.userPays, convenienceFee: pricing.ourMargin };
       });
       return res.json({ success: true, content: { variations: plans }, data: { content: { variations: plans } } });
     }
@@ -347,7 +346,6 @@ const getDataPlans = async (req, res) => {
       .sort({ costPrice: 1 })
       .lean();
 
-    const catalogData = pricingService.getCatalog().data;
     const plans = dbPlans.map(plan => {
       const pricing = pricingService.getDataPrice({ vtpassCost: plan.costPrice, forSomeoneElse: false });
       return {

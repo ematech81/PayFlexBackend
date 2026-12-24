@@ -17,6 +17,15 @@ const crypto = require('crypto');
 
 // ─── Pricing Configuration ────────────────────────────────────────────────────
 
+// Absolute ceiling (₦) a user may be charged above face value on airtime/data purchases.
+const MAX_AIRTIME_DATA_SURCHARGE = 5;
+
+function _resolveSurchargeCap(raw) {
+  const v = Number(raw);
+  if (raw === undefined || raw === '' || !Number.isFinite(v) || v < 0) return MAX_AIRTIME_DATA_SURCHARGE;
+  return Math.min(v, MAX_AIRTIME_DATA_SURCHARGE);
+}
+
 const config = {
   airtime: {
     mtn:      parseFloat(process.env.PRICING_AIRTIME_MARKUP_MTN)     || 0.03,
@@ -80,6 +89,12 @@ const config = {
     microThreshold: parseInt(process.env.PRICING_BETTING_MICRO_THRESHOLD)  || 500,
     microMargin:    parseInt(process.env.PRICING_BETTING_MICRO_MARGIN)     || 30,
   },
+  // HARD CEILING on what a user pays ABOVE the face value / vendor cost for airtime and data
+  // (markup + pay-for-others fee combined). Business rule: never more than ₦5.
+  // The environment can only LOWER it, never raise it (see _resolveSurchargeCap below).
+  surchargeCap: {
+    airtimeData: _resolveSurchargeCap(process.env.PRICING_AIRTIME_DATA_MAX_SURCHARGE),
+  },
   recipientFees: {
     airtimeData:      parseInt(process.env.PRICING_RECIPIENT_FEE_AIRTIME_DATA)      || 20,
     cableElectricity: parseInt(process.env.PRICING_RECIPIENT_FEE_CABLE_ELECTRICITY) || 30,
@@ -134,10 +149,11 @@ function logStartup() {
     `Glo:${(config.airtime.glo * 100).toFixed(1)}% ` +
     `9mobile:${(config.airtime['9mobile'] * 100).toFixed(1)}% | ` +
     `Data:${(config.data.markup * 100).toFixed(1)}%(min ₦${config.data.minMargin}) ` +
+    `[airtime/data user surcharge capped at ₦${config.surchargeCap.airtimeData}] ` +
     `Cable:${(config.cable.markup * 100).toFixed(1)}%(min ₦${config.cable.minMargin}) ` +
     `Elec:${(config.electricity.markup * 100).toFixed(1)}%(min ₦${config.electricity.minMargin}) | ` +
     `Betting fee ₦${b.vtuFlatFee + b.ourMargin} (micro<₦${b.microThreshold}: ₦${b.vtuFlatFee + b.microMargin}) | ` +
-    `Pay-for-others airtime/data:₦${rf.airtimeData} cable/elec:₦${rf.cableElectricity} ` +
+    `Pay-for-others airtime/data:₦${_capSurcharge(rf.airtimeData)} cable/elec:₦${rf.cableElectricity} ` +
     `exam:₦${rf.examPin} betting:₦${rf.betting} | ` +
     `config v${CONFIG_VERSION}`
   );
@@ -146,6 +162,18 @@ function logStartup() {
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 function _round2(n) {
   return Math.round(n * 100) / 100;
+}
+
+// Clamp a wanted surcharge to [0, cap].
+function _capSurcharge(wanted) {
+  return _round2(Math.min(Math.max(Number(wanted) || 0, 0), config.surchargeCap.airtimeData));
+}
+
+// Last line of defence: a pricing bug must fail loudly instead of overcharging a customer.
+function _assertWithinCap(kind, surcharge) {
+  if (surcharge > config.surchargeCap.airtimeData + 0.001) {
+    throw new Error(`[PRICING] ${kind} surcharge ₦${surcharge} exceeds the ₦${config.surchargeCap.airtimeData} cap`);
+  }
 }
 
 function _normaliseNetwork(network) {
@@ -166,14 +194,20 @@ function _normaliseNetwork(network) {
  * @returns {{ userPays, ourCost, ourMargin, recipientFee, marginType, provider }}
  */
 function getAirtimePrice({ network, amount, forSomeoneElse = false }) {
-  const key          = _normaliseNetwork(network);
-  const markup       = config.airtime[key] ?? config.airtime.mtn;
-  const recipientFee = forSomeoneElse ? config.recipientFees.airtimeData : 0;
+  const face = Number(amount);
+  if (!Number.isFinite(face) || face <= 0) throw new Error('getAirtimePrice: amount must be a positive number');
 
-  const ourCost   = _round2(amount * (1 - markup));
-  const ourMargin = _round2(amount * markup + recipientFee);
-  const userPays  = amount + recipientFee;
+  const key    = _normaliseNetwork(network);
+  const markup = config.airtime[key] ?? config.airtime.mtn;
+  // The network discount below is OUR margin from the vendor — it is NOT charged to the user.
+  // The only thing a user can pay above face value is the pay-for-others fee, capped at ₦5.
+  const recipientFee = forSomeoneElse ? _capSurcharge(config.recipientFees.airtimeData) : 0;
 
+  const ourCost   = _round2(face * (1 - markup));
+  const ourMargin = _round2(face * markup + recipientFee);
+  const userPays  = _round2(face + recipientFee);
+
+  _assertWithinCap('airtime', userPays - face);
   return { userPays, ourCost, ourMargin, recipientFee, providerFee: 0, marginType: 'markup', provider: 'vtpass' };
 }
 
@@ -185,14 +219,20 @@ function getAirtimePrice({ network, amount, forSomeoneElse = false }) {
  * @returns {{ userPays, ourCost, ourMargin, recipientFee, providerFee, marginType, provider }}
  */
 function getDataPrice({ vtpassCost, forSomeoneElse = false }) {
-  const rawMargin    = _round2(vtpassCost * config.data.markup);
-  const margin       = Math.max(rawMargin, config.data.minMargin);
-  const recipientFee = forSomeoneElse ? config.recipientFees.airtimeData : 0;
+  const cost = Number(vtpassCost);
+  if (!Number.isFinite(cost) || cost < 0) throw new Error('getDataPrice: vtpassCost must be a non-negative number');
 
-  const userPays  = _round2(vtpassCost + margin + recipientFee);
-  const ourMargin = _round2(margin + recipientFee);
+  // Markup (with its floor) is applied first, then the pay-for-others fee; the SUM is capped.
+  const rawMargin    = _round2(cost * config.data.markup);
+  const markupMargin = _capSurcharge(Math.max(rawMargin, config.data.minMargin));
+  const wantedFee    = forSomeoneElse ? config.recipientFees.airtimeData : 0;
+  const recipientFee = _capSurcharge(Math.min(wantedFee, config.surchargeCap.airtimeData - markupMargin));
+  const surcharge    = _round2(markupMargin + recipientFee);
 
-  return { userPays, ourCost: vtpassCost, ourMargin, recipientFee, providerFee: 0, marginType: 'markup', provider: 'vtpass' };
+  const userPays = _round2(cost + surcharge);
+
+  _assertWithinCap('data', userPays - cost);
+  return { userPays, ourCost: cost, ourMargin: surcharge, recipientFee, providerFee: 0, marginType: 'markup', provider: 'vtpass' };
 }
 
 // ─── Cable TV ─────────────────────────────────────────────────────────────────
@@ -359,12 +399,14 @@ function getCatalog() {
     airtime: {
       networks: ['mtn', 'airtel', 'glo', '9mobile'],
       note: 'Top up the face value — no extra fees on your own number.',
-      recipientFee: rf.airtimeData,
+      recipientFee: _capSurcharge(rf.airtimeData),
+      maxSurcharge: config.surchargeCap.airtimeData,
     },
     data: {
       markup: `${(config.data.markup * 100).toFixed(1)}%`,
       minMargin: config.data.minMargin,
-      recipientFee: rf.airtimeData,
+      recipientFee: _capSurcharge(rf.airtimeData),
+      maxSurcharge: config.surchargeCap.airtimeData,
     },
     cable: {
       recipientFee: rf.cableElectricity,
