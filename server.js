@@ -32,6 +32,7 @@ const startServer = async () => {
     // 2️⃣ Connect to MongoDB first
     await connectDB();
     console.log("✅ MongoDB connected successfully");
+    await require('./util/dataSanity').checkDataSanity();
 
     // 3️⃣ Initialize Express app
     const app = express();

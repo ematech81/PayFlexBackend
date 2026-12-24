@@ -29,7 +29,7 @@ let ledger, funding, payStack, payments, bills, reconciliation, idempotency, aut
 
 before(async () => {
   replSet = await MongoMemoryReplSet.create({ binary: { version: process.env.MONGOMS_VERSION || '6.0.14' }, instanceOpts: [{ launchTimeout: 90000 }], replSet: { count: 1 } });
-  await mongoose.connect(replSet.getUri(), { dbName: 'payflex_test' });
+  await require('./helpers/safeDb').connectTestDb(replSet.getUri(), 'payflex_test');
 
   User           = require('../models/user');
   Transaction    = require('../models/transaction');

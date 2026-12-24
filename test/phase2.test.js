@@ -16,7 +16,7 @@ before(async () => {
     binary: { version: process.env.MONGOMS_VERSION || '6.0.14' },
     instanceOpts: [{ launchTimeout: 90000 }], replSet: { count: 1 },
   });
-  await mongoose.connect(replSet.getUri(), { dbName: 'payflex_test_p2' });
+  await require('./helpers/safeDb').connectTestDb(replSet.getUri(), 'payflex_test_p2');
   User          = require('../models/user');
   Transaction   = require('../models/transaction');
   SupportReport = require('../models/supportReport');
