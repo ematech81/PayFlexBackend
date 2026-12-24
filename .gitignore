@@ -1,3 +1,6 @@
 .env
 node_modules/
 npm-debug.log
+
+# database backups contain personal data
+backups/
