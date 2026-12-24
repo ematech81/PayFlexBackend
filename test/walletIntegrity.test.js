@@ -449,11 +449,17 @@ test('S1 add-test-funds is OFF by default and impossible in production', async (
   assert.equal(await balanceOf(user), 0);
 
   process.env.NODE_ENV = 'test';
+  delete process.env.TEST_FUNDS_ALLOWED_USERS;
+  assert.equal((await call()).statusCode, 404, 'flag on but nobody allowlisted => fail closed');
+  assert.equal(await balanceOf(user), 0);
+
+  process.env.TEST_FUNDS_ALLOWED_USERS = `${user.email}|${user.phone}`;
   const ok = await call();
   assert.equal(ok.statusCode, 200);
   assert.equal(await balanceOf(user), 5000);
   assert.equal(await LedgerEntry.countDocuments({ kind: 'test_funds' }), 1);
   delete process.env.ENABLE_TEST_FUNDS;
+  delete process.env.TEST_FUNDS_ALLOWED_USERS;
 });
 
 test('S2 legacy airtime-to-cash webhook is off by default (cannot be used to mint money)', async () => {

@@ -84,6 +84,7 @@ function getLastSentFromExpiry(expires) {
 const { sendOtp } = require("../service/smsService");
 const reviewer = require("../util/reviewer");
 const audit = require("../services/audit");
+const devTools = require("../util/devTools");
 
 /**
  * Sends OTP via SMS + email.
@@ -1446,12 +1447,19 @@ exports.uploadProfilePhoto = async (req, res, next) => {
 
 exports.addTestFunds = async (req, res, next) => {
   // SAFETY: this endpoint mints money. It exists for local/sandbox testing only.
-  // It is OFF unless ENABLE_TEST_FUNDS=true, and can NEVER run when NODE_ENV=production.
-  if (process.env.NODE_ENV === 'production' || process.env.ENABLE_TEST_FUNDS !== 'true') {
-    return res.status(404).json({ success: false, message: 'Not found' });
-  }
+  // It needs ENABLE_TEST_FUNDS=true AND the caller on the TEST_FUNDS_ALLOWED_USERS allowlist
+  // (email + phone both matching), and can NEVER run when NODE_ENV=production.
+  // Anyone else gets the same 404 as when the feature is off.
+  const notFound = () => res.status(404).json({ success: false, message: 'Not found' });
+  if (!devTools.devToolsEnabled()) return notFound();
 
   try {
+    const caller = await User.findById(req.user.id || req.user._id).select('email phone').lean();
+    if (!devTools.isDevToolsUser(caller)) {
+      audit.record({ event: 'test_funds_denied', userId: req.user._id || req.user.id, ip: req.ip });
+      return notFound();
+    }
+
     const { amount } = req.body;
     const userId = req.user.id; // From auth middleware
     const n = Number(amount);
@@ -1487,6 +1495,16 @@ exports.addTestFunds = async (req, res, next) => {
 };
 
 
+
+// Tells the app whether to show the Developer Tools card. Never reveals the allowlist.
+exports.devToolsAccess = async (req, res) => {
+  try {
+    const caller = await User.findById(req.user.id || req.user._id).select('email phone').lean();
+    return res.json({ success: true, enabled: devTools.isDevToolsUser(caller) });
+  } catch {
+    return res.json({ success: true, enabled: false });
+  }
+};
 
 exports.me = async (req, res, next) => {
   try {

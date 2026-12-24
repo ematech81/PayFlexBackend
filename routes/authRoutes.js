@@ -20,6 +20,7 @@ const {
   updateRequirePinOnOpen,
   setPinAfterReset,
   addTestFunds,
+  devToolsAccess,
   changeLoginPin,
   updateProfile,
   changeTransactionPin,
@@ -356,6 +357,8 @@ router.post(
  ],
   addTestFunds
 );
+
+router.get("/dev-tools", protect, devToolsAccess);
 
 // 12. Me
 router.get("/me", protect, me);
