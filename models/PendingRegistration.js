@@ -9,6 +9,7 @@ const pendingRegistrationSchema = new mongoose.Schema({
   otpHash:      { type: String, required: true, select: false },
   otpExpires:   { type: Date,   required: true },
   consentAt:    { type: Date },
+  referralCode: { type: String, uppercase: true, trim: true, maxlength: 40 },
   otpFailCount: { type: Number, default: 0 },
   createdAt:    { type: Date,   default: Date.now },
 });

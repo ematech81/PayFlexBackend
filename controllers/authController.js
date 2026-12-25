@@ -178,7 +178,7 @@ exports.register = async (req, res, next) => {
       return res.status(400).json({ success: false, errors: errors.array() });
     }
 
-    const { firstName, lastName, email, phone, password, acceptedTerms } = req.body;
+    const { firstName, lastName, email, phone, password, acceptedTerms, referralCode } = req.body;
 
     // Consent: the user must accept the Terms and Privacy Policy to create an account.
     if (acceptedTerms !== true) {
@@ -189,6 +189,14 @@ exports.register = async (req, res, next) => {
     }
     const normalizedEmail = email?.toLowerCase().trim();
     const normalizedPhone = toE164(phone);
+
+    // Optional referral code: catch typos now. The referral only COUNTS after the new user's first
+    // qualifying wallet funding (services/referral.js).
+    const referral = require("../services/referral");
+    const cleanReferralCode = referral.normaliseCode(referralCode);
+    if (cleanReferralCode && !(await referral.findReferrerId(cleanReferralCode))) {
+      return res.status(400).json({ success: false, message: "That referral code is not valid. Check it or leave it blank." });
+    }
 
     // Step 2: Check if email/phone already belong to a verified account
     const existingUser = await User.findOne({
@@ -222,6 +230,7 @@ exports.register = async (req, res, next) => {
         otpHash,
         otpExpires: expiresAt,
         consentAt:  new Date(),
+        referralCode: cleanReferralCode || undefined,
         createdAt:  new Date(), // reset TTL on re-attempt
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -330,7 +339,9 @@ exports.verifyPhoneOtpPublic = async (req, res, next) => {
 
     // OTP is correct — now create the real User
     const devices = deviceId ? [deviceId.trim().toLowerCase()] : [];
+    const referrerId = pending.referralCode ? await require("../services/referral").findReferrerId(pending.referralCode) : null;
     const user = await User.create({
+      ...(referrerId ? { referredBy: referrerId } : {}),
       firstName:       pending.firstName,
       lastName:        pending.lastName,
       email:           pending.email,

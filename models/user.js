@@ -145,6 +145,10 @@ const userSchema = new mongoose.Schema(
       ref: 'User',
     },
 
+    // Set once, when the referred user's first qualifying wallet funding is credited
+    // (that is the moment the referrer's totalReferrals goes up). See services/referral.js.
+    referralQualifiedAt: { type: Date, default: null },
+
     claimedMilestones: {
       type: [Number],
       default: [],

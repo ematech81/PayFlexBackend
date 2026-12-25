@@ -184,6 +184,11 @@ async function settleTopup({ reference, userId, fetchCharge, source = 'unknown' 
     await session.endSession();
   }
 
+  // First qualifying top-up makes the referral count (best effort; never affects the top-up).
+  if (result && result.state === 'credited') {
+    await require('./referral').qualifyReferral(claimed.userId, claimed.amount);
+  }
+
   return result;
 }
 
