@@ -6,7 +6,7 @@ const { protect } = require('../middleware/auth');
 const idempotency = require('../middleware/idempotency');
 const verifyPin  = require('../middleware/verifyPin');
 const {
-  getStates, getCities, getRoutes, getBuses,
+  getStates, getCities, getRoutes, getBuses, getBusOperators,
   getSchedules, getSchedulePackages, getSeats, buyBusTicket,
   getExperiences, getExperienceDetails, getExperienceTickets, buyExperienceTickets,
   getMovies, getCinemaDetails, getAvailableDates, getCinemaTicketTypes, buyCinemaTickets,
@@ -27,6 +27,7 @@ router.use((req, res, next) => {
 });
 
 // ── Bus Ticketing ─────────────────────────────────────────────────────────────
+router.get('/bus/operators',       protect, getBusOperators);
 router.get('/bus/states',         protect, getStates);
 router.get('/bus/cities',         protect, getCities);
 router.get('/bus/routes',         protect, getRoutes);

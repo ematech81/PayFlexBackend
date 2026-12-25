@@ -819,9 +819,21 @@ const getCategories = async (req, res) => {
   return res.json({ success: true, data: [] });
 };
 
+// Bus transporters (GUO, ABC, ...) for the operator picker.
+const getBusOperators = async (req, res) => {
+  try {
+    const operators = await require('../services/busCatalog').listOperators();
+    res.json({ success: true, data: { operators } });
+  } catch (err) {
+    console.error('[merpi] getBusOperators:', merpiErrMsg(err));
+    res.status(err.response?.status || 502).json({ success: false, message: merpiErrMsg(err) });
+  }
+};
+
 const getBusinesses = async (req, res) => {
   try {
-    const { data } = await merpi.get('/v1/merpi/businesses', { params: req.query });
+    // Docs: GET /api/v1/merpi/business (singular), optional business_type=entertainment|bus|hospitality
+    const { data } = await merpi.get('/v1/merpi/business', { params: req.query });
     res.json({ success: true, data });
   } catch (err) {
     console.error('[merpi] getBusinesses:', merpiErrMsg(err));
@@ -867,7 +879,7 @@ const getTransaction = async (req, res) => {
 
 module.exports = {
   // Bus
-  getStates, getCities, getRoutes, getBuses,
+  getStates, getCities, getRoutes, getBuses, getBusOperators,
   getSchedules, getSchedulePackages, getSeats, buyBusTicket,
   // Events
   getExperiences, getExperienceDetails, getExperienceTickets, buyExperienceTickets,
