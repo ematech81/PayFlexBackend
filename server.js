@@ -163,6 +163,9 @@ const startServer = async () => {
     // Low-balance alerts for MERPI and the NIN/BVN provider (production, or PROVIDER_BALANCE_MONITOR=true)
     startProviderBalanceMonitor();
 
+    // Referral sweep: counts referrals whose friends have now funded AND bought something (idempotent, multi-instance safe)
+    require('./services/referral').startReferralSweep();
+
     // Margin sanity check: once per day at ~midnight
     setInterval(() => runMarginSanityCheck().catch(err =>
       console.error('[marginSanity] Unhandled error:', err.message)

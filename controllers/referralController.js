@@ -50,16 +50,20 @@ exports.getReferralInfo = async (req, res) => {
 
     // Get list of referred users
     const referredUsersRaw = await User.find({ referredBy: userId })
-      .select('firstName lastName email createdAt referralQualifiedAt')
+      .select('firstName lastName email createdAt referralQualifiedAt isActive')
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
+    const maskEmail = (e) => (e ? `${String(e).slice(0, 3)}***` : '');
     const referredUsers = referredUsersRaw.map((u) => ({
-      _id: u._id, firstName: u.firstName, lastName: u.lastName, email: u.email, createdAt: u.createdAt,
+      _id: u._id, firstName: u.firstName, lastName: u.lastName, email: maskEmail(u.email), createdAt: u.createdAt,
+      ...referralService.referralStatus(u),
       qualified: Boolean(u.referralQualifiedAt),
     }));
-    const pendingReferrals = await User.countDocuments({ referredBy: userId, referralQualifiedAt: null });
+    const pendingReferrals = await User.countDocuments({ referredBy: userId, referralQualifiedAt: null, isActive: { $ne: false } });
     const total = user.totalReferrals || 0;
+    // Referrals past the hold and still valid: this, not the raw total, is what unlocks rewards.
+    const matureReferrals = await referralService.matureReferralCount(userId);
     const next = MILESTONES.find((m) => !(user.claimedMilestones || []).includes(m.count));
 
     // Get referral transactions
@@ -83,8 +87,11 @@ exports.getReferralInfo = async (req, res) => {
         claimedMilestones: user.claimedMilestones || [],
         recentTransactions: referralTransactions,
         pendingReferrals,
+        matureReferrals,
+        holdDays: referralService.holdDays(),
         qualifyMinFunding: referralService.minFunding(),
-        nextMilestone: next ? { count: next.count, reward: next.reward, remaining: Math.max(next.count - total, 0) } : null,
+        rewardsPaused: referralService.rewardsPaused(),
+        nextMilestone: next ? { count: next.count, reward: next.reward, remaining: Math.max(next.count - matureReferrals, 0) } : null,
       },
     });
   } catch (error) {
@@ -275,12 +282,23 @@ exports.claimMilestoneReward = async (req, res) => {
       });
     }
 
-    // Check if eligible
-    if ((user.totalReferrals || 0) < milestone) {
-      return res.status(400).json({
+    // Rewards can be switched off at any time (REFERRAL_REWARDS_PAUSED=true); nothing is lost, users claim later.
+    if (referralService.rewardsPaused()) {
+      return res.status(503).json({
         success: false,
-        message: `You need ${milestone - (user.totalReferrals || 0)} more referrals to claim this reward`,
+        message: 'Referral rewards are temporarily paused. Your referrals are safe; please try again later.',
       });
+    }
+
+    // Eligibility uses referrals that are past the hold and still valid, not the raw counter.
+    const counted = user.totalReferrals || 0;
+    const mature = await referralService.matureReferralCount(user._id);
+    if (mature < milestone) {
+      const hold = referralService.holdDays();
+      const message = counted >= milestone
+        ? `You have ${counted} referrals, but only ${mature} have passed the ${hold}-day check. Rewards unlock as the rest clear it.`
+        : `You need ${milestone - counted} more referrals to claim this reward`;
+      return res.status(400).json({ success: false, message });
     }
 
     // Check if already claimed
@@ -292,18 +310,37 @@ exports.claimMilestoneReward = async (req, res) => {
       });
     }
 
-    // Credit reward
-    // Claim the milestone first (ledger key makes a double-claim a no-op).
-    const credited = await walletLedger.creditOnce({
-      userId: user._id, amount: rewardAmount, kind: 'referral_milestone',
-      reference: `milestone:${user._id}:${milestone}`,
-    });
+    // Monthly budget: reserve first (atomic), pay, and give the reservation back if nothing was paid.
+    const reserved = await referralService.reserveBudget(rewardAmount);
+    if (!reserved) {
+      return res.status(503).json({
+        success: false,
+        message: "This month's referral reward budget has been used up. Your referrals are safe; please claim again next month.",
+      });
+    }
+
+    let credited;
+    try {
+      // Claim the milestone (ledger key makes a double-claim a no-op).
+      credited = await walletLedger.creditOnce({
+        userId: user._id, amount: rewardAmount, kind: 'referral_milestone',
+        reference: `milestone:${user._id}:${milestone}`,
+      });
+    } catch (err) {
+      await referralService.releaseBudget(rewardAmount).catch(() => {});
+      throw err;
+    }
     if (credited.duplicate) {
+      await referralService.releaseBudget(rewardAmount).catch(() => {});
+      // Paid before but the "claimed" mark is missing (an earlier request died half-way): repair it.
+      await User.updateOne({ _id: user._id }, { $addToSet: { claimedMilestones: milestone } }).catch(() => {});
       return res.status(400).json({ success: false, message: 'Milestone already claimed' });
     }
-    user.referralEarnings = (user.referralEarnings || 0) + rewardAmount;
-    user.claimedMilestones = [...claimedMilestones, milestone];
-    await user.save();
+    // Atomic bookkeeping: no read-modify-write on a possibly stale copy of the user.
+    await User.updateOne(
+      { _id: user._id },
+      { $inc: { referralEarnings: rewardAmount }, $addToSet: { claimedMilestones: milestone } }
+    );
 
     // History record only. The money has already moved, so a failure here must not look like a failed claim.
     await Transaction.create({
