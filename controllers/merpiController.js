@@ -202,10 +202,10 @@ const getCities = async (req, res) => {
 
 const getRoutes = async (req, res) => {
   try {
-    const { from_city_id, to_city_id, price, business_id, search } = req.query;
-    console.log('[merpi] getRoutes params:', { from_city_id, to_city_id });
+    const { from_city_id, to_city_id, price, business_id, search, page } = req.query;
+    console.log('[merpi] getRoutes params:', { from_city_id, to_city_id, page });
     const { data } = await merpi.get('/v2/merpi/transport/routes', {
-      params: { from_city_id, to_city_id, price, business_id, search },
+      params: { from_city_id, to_city_id, price, business_id, search, page },
     });
     console.log('[merpi] getRoutes raw response keys:', Object.keys(data || {}),
       '| data.data type:', typeof data?.data,
@@ -819,6 +819,17 @@ const getCategories = async (req, res) => {
   return res.json({ success: true, data: [] });
 };
 
+// One transporter's routes (with prices) plus the departure → destination index.
+const getOperatorRoutes = async (req, res) => {
+  try {
+    const result = await require('../services/busCatalog').listOperatorRoutes(req.params.businessId);
+    res.json({ success: true, data: result });
+  } catch (err) {
+    console.error('[merpi] getOperatorRoutes:', merpiErrMsg(err));
+    res.status(err.statusCode || err.response?.status || 502).json({ success: false, message: merpiErrMsg(err) });
+  }
+};
+
 // Bus transporters (GUO, ABC, ...) for the operator picker.
 const getBusOperators = async (req, res) => {
   try {
@@ -879,7 +890,7 @@ const getTransaction = async (req, res) => {
 
 module.exports = {
   // Bus
-  getStates, getCities, getRoutes, getBuses, getBusOperators,
+  getStates, getCities, getRoutes, getBuses, getBusOperators, getOperatorRoutes,
   getSchedules, getSchedulePackages, getSeats, buyBusTicket,
   // Events
   getExperiences, getExperienceDetails, getExperienceTickets, buyExperienceTickets,

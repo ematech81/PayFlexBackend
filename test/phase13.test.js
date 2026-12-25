@@ -61,3 +61,64 @@ test('with no cached copy a MERPI failure is reported, not hidden', async () => 
 test('empty list is a valid answer', async () => {
   assert.deepEqual(await cat.listOperators({ client: stub([page([])]) }), []);
 });
+
+// ── routes of one transporter ────────────────────────────────────────────────
+const city = (id, name, sid, sname) => ({ address: `${name} park`, city: { id, name, state: { id: sid, name: sname } } });
+const route = (id, from, to, biz, price = 2625, extra = {}) => ({
+  id, price, schedule_type: 'timed',
+  price_breakdown: { ticket_price: 2500, convenience_fee: 50, merchant_commission: 75 },
+  from, to, terminal: { id: 7, name: 'Terminal One' }, business: { id: biz, name: 'Op', type: 'bus' }, ...extra,
+});
+const ABA = city(1, 'Aba', 10, 'Abia'), UMU = city(2, 'Umuahia', 10, 'Abia'), IYA = city(3, 'Iyana-Ipaja', 20, 'Lagos'), COK = city(4, 'Coker', 20, 'Lagos');
+const rpage = (routes, next = null) => ({ data: { success: true, data: { routes, next_page: next } } });
+
+test('operator routes: normalised, price breakdown kept, departure → destination index built', async () => {
+  const c = stub([rpage([route(2, UMU, COK, 'guo'), route(1, ABA, IYA, 'guo'), route(3, ABA, COK, 'guo')])]);
+  const out = await cat.listOperatorRoutes('guo', { client: c });
+  assert.deepEqual(c.calls[0], { path: '/v2/merpi/transport/routes', params: { business_id: 'guo', page: 1 } });
+  assert.deepEqual(out.routes.map((r) => r.id), [1, 2, 3]);
+  assert.deepEqual(out.routes[0], {
+    id: 1, price: 2625, ticketPrice: 2500, convenienceFee: 50, commission: 75, scheduleType: 'timed',
+    from: { cityId: 1, city: 'Aba', stateId: 10, state: 'Abia', address: 'Aba park' },
+    to: { cityId: 3, city: 'Iyana-Ipaja', stateId: 20, state: 'Lagos', address: 'Iyana-Ipaja park' },
+    terminal: { id: 7, name: 'Terminal One' }, businessId: 'guo',
+  });
+  assert.deepEqual(out.departures, [
+    { cityId: 1, label: 'Abia - Aba', destinations: [{ cityId: 4, label: 'Lagos - Coker' }, { cityId: 3, label: 'Lagos - Iyana-Ipaja' }] },
+    { cityId: 2, label: 'Abia - Umuahia', destinations: [{ cityId: 4, label: 'Lagos - Coker' }] },
+  ]);
+});
+
+test('operator routes: other transporters\' routes are filtered out even if MERPI ignores business_id', async () => {
+  const c = stub([rpage([route(1, ABA, IYA, 'guo'), route(2, ABA, COK, 'abc'), route(3, UMU, COK, 'guo')])]);
+  const out = await cat.listOperatorRoutes('guo', { client: c });
+  assert.deepEqual(out.routes.map((r) => r.id), [1, 3]);
+});
+
+test('operator routes: follows pages; falls back to the unfiltered catalogue when MERPI rejects business_id', async () => {
+  const bad = Object.assign(new Error('bad param'), { response: { status: 400 } });
+  const c = stub([bad, rpage([route(1, ABA, IYA, 'guo'), route(2, ABA, COK, 'abc')], 2), rpage([route(3, UMU, COK, 'guo')])]);
+  const out = await cat.listOperatorRoutes('guo', { client: c });
+  assert.deepEqual(c.calls.map((x) => x.params), [{ business_id: 'guo', page: 1 }, { page: 1 }, { page: 2 }]);
+  assert.deepEqual(out.routes.map((r) => r.id), [1, 3]);
+});
+
+test('operator routes: junk entries dropped, 404 means "no routes", empty id refused', async () => {
+  const junk = [{ id: 9 }, route(5, ABA, IYA, 'guo', 0), route(6, { address: 'x' }, IYA, 'guo'), route(7, ABA, IYA, 'guo', 3000)];
+  assert.deepEqual((await cat.listOperatorRoutes('guo', { client: stub([rpage(junk)]) })).routes.map((r) => r.id), [7]);
+  cat._resetForTests();
+  const nf = Object.assign(new Error('No routes found'), { response: { status: 404 } });
+  assert.deepEqual(await cat.listOperatorRoutes('guo', { client: stub([nf]) }), { routes: [], departures: [] });
+  await assert.rejects(cat.listOperatorRoutes('  ', { client: stub([]) }), /businessId is required/);
+});
+
+test('operator routes: cached per transporter, stale copy survives an outage', async () => {
+  const c = stub([rpage([route(1, ABA, IYA, 'guo')]), rpage([route(2, ABA, COK, 'abc')]), new Error('ENOTFOUND')]);
+  const t0 = 5_000_000;
+  await cat.listOperatorRoutes('guo', { client: c, now: t0 });
+  await cat.listOperatorRoutes('guo', { client: c, now: t0 + 1000 });
+  assert.equal(c.calls.length, 1, 'cached');
+  assert.equal((await cat.listOperatorRoutes('abc', { client: c, now: t0 })).routes[0].id, 2, 'separate cache per transporter');
+  const stale = await cat.listOperatorRoutes('guo', { client: c, now: t0 + cat.TTL_MS + 1 });
+  assert.equal(stale.routes[0].id, 1, 'MERPI down: last good copy');
+});
