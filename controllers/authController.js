@@ -667,9 +667,11 @@ exports.verifyDeviceOtp = async (req, res, next) => {
 
     if (!user) {
       console.log(`❌ User not found: ${maskPhone(normalizedPhone)}`);
-      return res.status(404).json({
+      // Identical to the reply a registered number gets when no code is pending.
+      return res.status(400).json({
         success: false,
-        message: "User not found",
+        message: "No verification code found. Please login again.",
+        shouldRetryLogin: true,
       });
     }
 
@@ -848,9 +850,10 @@ exports.resendDeviceOtp = async (req, res, next) => {
       .select("+phoneOTP +phoneOTPExpires");
 
     if (!user) {
-      return res.status(404).json({
-        success: false,
-        message: "User not found",
+      // Same reply as a successful send, so this can't be used to discover registered numbers.
+      return res.status(200).json({
+        success: true,
+        message: "If this number is registered, a new access key has been sent.",
       });
     }
 
@@ -1163,7 +1166,9 @@ exports.forgotLoginPin = async (req, res) => {
   const { phone } = req.body;
   const normalized = toE164(phone);
   const user = await User.findOne({ phone: normalized });
-  if (!user) return res.status(404).json({ success: false, message: "User not found" });
+  const GENERIC_SENT = "If this number is registered, an access key has been sent. It may take up to 2 minutes to arrive.";
+  // Same answer for unknown numbers so this endpoint can't be used to discover who has an account.
+  if (!user) return res.json({ success: true, message: GENERIC_SENT });
 
   const code = generateAlphanumericOTP();
   user.resetCode = await bcrypt.hash(String(code), 8);
@@ -1175,7 +1180,7 @@ exports.forgotLoginPin = async (req, res) => {
 
   res.json({
     success: true,
-    message: "Your access key has been sent. It may take up to 2 minutes to arrive.",
+    message: GENERIC_SENT,
     ...(devOtp && { devOtp }),
   });
 };
