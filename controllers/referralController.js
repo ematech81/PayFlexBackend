@@ -3,6 +3,7 @@ const User = require('../models/user');
 const Transaction = require('../models/transaction');
 const crypto = require('crypto');
 const walletLedger = require('../services/walletLedger');
+const { MILESTONES, milestoneReward } = require('../services/referralRewards');
 
 // ============================================
 // HELPER FUNCTIONS
@@ -45,7 +46,7 @@ exports.getReferralInfo = async (req, res) => {
     console.log('📊 Getting referral info for user:', userId);
 
     const user = await User.findById(userId).select(
-      'referralCode referralLink totalReferrals referralEarnings referredBy'
+      'referralCode referralLink totalReferrals referralEarnings referredBy claimedMilestones'
     );
 
     if (!user) {
@@ -85,6 +86,8 @@ exports.getReferralInfo = async (req, res) => {
         totalReferrals: user.totalReferrals || 0,
         totalEarnings: user.referralEarnings || 0,
         referredUsers,
+        milestones: MILESTONES,
+        claimedMilestones: user.claimedMilestones || [],
         recentTransactions: referralTransactions,
         currentTier: user.totalReferrals <= 10 ? 1 : user.totalReferrals <= 30 ? 2 : 3,
         nextTierReferrals: user.totalReferrals <= 10 ? 10 - user.totalReferrals : user.totalReferrals <= 30 ? 30 - user.totalReferrals : 0,
@@ -208,7 +211,7 @@ exports.applyReferralCode = async (req, res) => {
       userId: referrer._id,
       type: 'referral_bonus',
       amount: rewardAmount,
-      status: 'successful',
+      status: 'success',
       description: `Referral bonus from ${newUser.firstName} ${newUser.lastName}`,
       reference: `REF_${Date.now()}_${referrer._id}`,
     });
@@ -285,9 +288,17 @@ exports.getLeaderboard = async (req, res) => {
 exports.claimMilestoneReward = async (req, res) => {
   try {
     const userId = req.user._id;
-    const { milestone } = req.body; // 10, 25, 50, 100
+    const milestone = Number(req.body.milestone);
 
     console.log('🎉 Claiming milestone reward:', milestone, 'for user:', userId);
+
+    const rewardAmount = milestoneReward(milestone);
+    if (!rewardAmount) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid milestone',
+      });
+    }
 
     const user = await User.findById(userId);
 
@@ -299,10 +310,10 @@ exports.claimMilestoneReward = async (req, res) => {
     }
 
     // Check if eligible
-    if (user.totalReferrals < milestone) {
+    if ((user.totalReferrals || 0) < milestone) {
       return res.status(400).json({
         success: false,
-        message: `You need ${milestone - user.totalReferrals} more referrals to claim this reward`,
+        message: `You need ${milestone - (user.totalReferrals || 0)} more referrals to claim this reward`,
       });
     }
 
@@ -312,23 +323,6 @@ exports.claimMilestoneReward = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'You have already claimed this milestone reward',
-      });
-    }
-
-    // Milestone rewards
-    const milestoneRewards = {
-      10: 2000,
-      25: 5000,
-      50: 15000,
-      100: 50000,
-    };
-
-    const rewardAmount = milestoneRewards[milestone];
-
-    if (!rewardAmount) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid milestone',
       });
     }
 
@@ -345,15 +339,15 @@ exports.claimMilestoneReward = async (req, res) => {
     user.claimedMilestones = [...claimedMilestones, milestone];
     await user.save();
 
-    // Create transaction
+    // History record only. The money has already moved, so a failure here must not look like a failed claim.
     await Transaction.create({
       userId: user._id,
       type: 'referral_bonus',
       amount: rewardAmount,
-      status: 'successful',
+      status: 'success',
       description: `Milestone reward: ${milestone} referrals`,
       reference: `MILESTONE_${milestone}_${Date.now()}`,
-    });
+    }).catch((e) => console.error('[referral] could not write history record:', e.message));
 
     res.json({
       success: true,

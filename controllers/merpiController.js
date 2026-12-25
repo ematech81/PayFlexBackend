@@ -1,6 +1,7 @@
 'use strict';
 
 const merpi            = require('../services/merpiService');
+const providerBalance = require('../util/providerBalanceMonitor');
 const MerpiTransaction = require('../models/merpiTransaction');
 const User             = require('../models/user');
 const {
@@ -18,6 +19,13 @@ function genRef(prefix) {
 
 function merpiErrMsg(err) {
   return err.response?.data?.message || err.response?.data?.error || err.message || 'MERPI request failed';
+}
+
+// Purchase failures: if MERPI itself is out of funds, alert ops and show users a neutral message.
+function purchaseFailureMessage(err) {
+  return providerBalance.reportProviderError('merpi', err)
+    ? 'This service is temporarily unavailable. Please try again later.'
+    : merpiErrMsg(err);
 }
 
 function isDeprecated(err, data) {
@@ -159,7 +167,7 @@ async function buyTicket({ req, res, type, merpiPath, extraValidate }) {
 
     return res.status(err.response?.status || 502).json({
       success: false,
-      message: merpiErrMsg(err),
+      message: purchaseFailureMessage(err),
     });
   }
 }
@@ -390,7 +398,7 @@ const buyExperienceTickets = async (req, res) => {
     }).catch(() => {});
     return res.status(lastErr.response?.status || 502).json({
       success: false,
-      message: merpiErrMsg(lastErr),
+      message: purchaseFailureMessage(lastErr),
     });
   }
 
@@ -577,7 +585,7 @@ const buyCinemaTickets = async (req, res) => {
 
     return res.status(err.response?.status || 502).json({
       success: false,
-      message: merpiErrMsg(err),
+      message: purchaseFailureMessage(err),
     });
   }
 
@@ -643,7 +651,7 @@ const buyCinemaTickets = async (req, res) => {
 
     return res.status(err.response?.status || 502).json({
       success: false,
-      message: merpiErrMsg(err),
+      message: purchaseFailureMessage(err),
     });
   }
 };
@@ -772,7 +780,7 @@ const bookHotelRoom = async (req, res) => {
 
     return res.status(lastErr.response?.status || 502).json({
       success: false,
-      message: merpiErrMsg(lastErr),
+      message: purchaseFailureMessage(lastErr),
     });
   }
 

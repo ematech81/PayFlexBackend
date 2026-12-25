@@ -1,5 +1,6 @@
 // controllers/verificationController.js
 const axios = require('axios');
+const providerBalance = require('../util/providerBalanceMonitor');
 const bcrypt = require('bcryptjs');
 const User = require('../models/user');
 const Transaction = require('../models/transaction');
@@ -251,7 +252,12 @@ const verifyNIN = async (req, res) => {
     }
   } catch (error) {
     console.error('❌ Verify NIN Error:', error.message);
-    
+
+    // Provider out of funds: alert ops, show users a neutral message (never the provider's wording).
+    if (providerBalance.reportProviderError('ninbvn', error)) {
+      return res.status(503).json({ success: false, message: 'This service is temporarily unavailable. Please try again later.' });
+    }
+
     if (error.response?.data) {
       return res.status(error.response.status || 400).json({
         success: false,
@@ -330,7 +336,12 @@ const searchNINByPhone = async (req, res) => {
     }
   } catch (error) {
     console.error('❌ NIN Phone Search Error:', error.message);
-    
+
+    // Provider out of funds: alert ops, show users a neutral message (never the provider's wording).
+    if (providerBalance.reportProviderError('ninbvn', error)) {
+      return res.status(503).json({ success: false, message: 'This service is temporarily unavailable. Please try again later.' });
+    }
+
     if (error.response?.data) {
       return res.status(error.response.status || 400).json({
         success: false,
@@ -398,7 +409,12 @@ const searchNINByTracking = async (req, res) => {
     }
   } catch (error) {
     console.error('❌ NIN Tracking Search Error:', error.message);
-    
+
+    // Provider out of funds: alert ops, show users a neutral message (never the provider's wording).
+    if (providerBalance.reportProviderError('ninbvn', error)) {
+      return res.status(503).json({ success: false, message: 'This service is temporarily unavailable. Please try again later.' });
+    }
+
     if (error.response?.data) {
       return res.status(error.response.status || 400).json({
         success: false,
@@ -481,7 +497,12 @@ const verifyBVN = async (req, res) => {
     }
   } catch (error) {
     console.error('❌ Verify BVN Error:', error.message);
-    
+
+    // Provider out of funds: alert ops, show users a neutral message (never the provider's wording).
+    if (providerBalance.reportProviderError('ninbvn', error)) {
+      return res.status(503).json({ success: false, message: 'This service is temporarily unavailable. Please try again later.' });
+    }
+
     if (error.response?.data) {
       return res.status(error.response.status || 400).json({
         success: false,
@@ -560,7 +581,12 @@ const searchBVNByPhone = async (req, res) => {
     }
   } catch (error) {
     console.error('❌ BVN Phone Search Error:', error.message);
-    
+
+    // Provider out of funds: alert ops, show users a neutral message (never the provider's wording).
+    if (providerBalance.reportProviderError('ninbvn', error)) {
+      return res.status(503).json({ success: false, message: 'This service is temporarily unavailable. Please try again later.' });
+    }
+
     if (error.response?.data) {
       return res.status(error.response.status || 400).json({
         success: false,

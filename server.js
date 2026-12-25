@@ -10,6 +10,7 @@ const vtuAfricaService   = require("./services/vtuAfricaService");
 const pricingService     = require("./services/pricingService");
 const { runReconciliation }    = require("./util/reconciliationJob");
 const { checkBalance }         = require("./util/vtuAfricaMonitor");
+const { startProviderBalanceMonitor } = require("./util/providerBalanceMonitor");
 const { runMarginSanityCheck } = require("./util/marginSanityCheck");
 
 const connectDB = require("./config/db");
@@ -158,6 +159,9 @@ const startServer = async () => {
     setInterval(() => checkBalance().catch(err =>
       console.error('[vtuAfricaMonitor] Unhandled error:', err.message)
     ), 60 * 60 * 1000);
+
+    // Low-balance alerts for MERPI and the NIN/BVN provider (production, or PROVIDER_BALANCE_MONITOR=true)
+    startProviderBalanceMonitor();
 
     // Margin sanity check: once per day at ~midnight
     setInterval(() => runMarginSanityCheck().catch(err =>
