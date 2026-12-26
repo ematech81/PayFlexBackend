@@ -270,8 +270,101 @@ const getSeats = async (req, res) => {
   }
 };
 
-const buyBusTicket = (req, res) =>
-  buyTicket({ req, res, type: 'bus_ticket', merpiPath: '/v2/merpi/transport/buy/tickets' });
+// Bus purchase: price is fixed by the SERVER, seats are held first, and the wallet is refunded on any definite failure.
+//   1 plan (validate + server price)  2 debit wallet  3 hold seats  4 buy  5 confirm
+// A buy call that returns NO response (timeout/network) is ambiguous — MERPI may have issued the ticket — so that one
+// case is left 'pending' (not refunded) for manual reconciliation instead of risking a refund plus a ticket.
+const buyBusTicket = async (req, res) => {
+  const busBooking = require('../services/busBooking');
+  const userId = req.user.id || req.user._id;
+
+  const planned = await busBooking.planBooking(req.body, { normalisePhone: normalizeNgPhone });
+  if (planned.error) {
+    return res.status(planned.error.status).json({ success: false, code: planned.error.code, message: planned.error.message });
+  }
+  const { plan } = planned;
+  const amount = plan.charge;
+
+  let user;
+  try {
+    user = await User.findById(userId).select('+walletBalance');
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' });
+    validateWalletBalance(user, amount);
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+
+  const reference = genRef('BUSTICKET');
+  const refund = async (why) =>
+    refundWalletBalance(user, amount, null, { kind: 'refund', reference: `${reference}-refund`, meta: { why } })
+      .catch((re) => console.error(`[merpi] bus_ticket refund failed (${reference}):`, re.message));
+  const markFailed = (txn, details) =>
+    MerpiTransaction.findByIdAndUpdate(txn._id, { status: 'failed', bookingDetails: details }).catch(() => {});
+
+  // Debit + pending record
+  let txn;
+  try {
+    await deductWalletBalance(user, amount, null, { kind: 'purchase', reference });
+    try {
+      txn = await MerpiTransaction.create({ userId, type: 'bus_ticket', reference, amount, status: 'pending', walletDeducted: true });
+    } catch (e) {
+      await refund('record_failed');
+      throw e;
+    }
+  } catch (err) {
+    if (err.code === 'LIMIT_EXCEEDED') return res.status(400).json({ success: false, message: err.message });
+    if (/insufficient/i.test(err.message || '')) return res.status(400).json({ success: false, message: err.message });
+    console.error('[merpi] bus_ticket DB phase failed:', err.message);
+    return res.status(500).json({ success: false, message: 'Could not initiate booking. Please try again.' });
+  }
+
+  // Hold the seats
+  let reservationIds = [];
+  try {
+    const { data } = await merpi.post('/v1/merpi/validate', busBooking.holdPayload(plan));
+    reservationIds = busBooking.reservationIdsOf(data);
+    if (reservationIds.length === 0) throw new Error('MERPI returned no reservation');
+  } catch (err) {
+    console.error('[merpi] bus_ticket hold failed -> status', err.response?.status, 'body', JSON.stringify(err.response?.data));
+    await refund('hold_failed');
+    await markFailed(txn, err.response?.data ?? { error: err.message });
+    const status = err.response?.status;
+    const message = status === 409 ? 'Those seats were just taken. Please choose different seats.' : purchaseFailureMessage(err);
+    return res.status(status && status < 500 ? status : 502).json({ success: false, message });
+  }
+
+  // Buy
+  try {
+    const { data } = await merpi.post('/v2/merpi/transport/buy/tickets', busBooking.buyPayload(plan, reservationIds, reference));
+    await MerpiTransaction.findByIdAndUpdate(txn._id, { status: 'confirmed', bookingDetails: data }).catch(() => {});
+    return res.json({ success: true, reference, booking: data?.data ?? data, newBalance: user.walletBalance });
+  } catch (err) {
+    console.error('[merpi] bus_ticket buy failed -> status', err.response?.status, 'body', JSON.stringify(err.response?.data));
+
+    if (!err.response) {
+      // No answer from MERPI: the ticket may or may not exist. Do not refund automatically.
+      await MerpiTransaction.findByIdAndUpdate(txn._id, { bookingDetails: { unconfirmed: true, error: err.message } }).catch(() => {});
+      console.error(`[merpi] bus_ticket ${reference} UNCONFIRMED — needs manual check with MERPI before refunding.`);
+      return res.status(202).json({
+        success: false, pending: true, reference,
+        message: 'We could not confirm your booking yet. If it did not go through, your wallet will be refunded. Please check My Orders before trying again.',
+      });
+    }
+
+    // MERPI answered with an error: the ticket was NOT issued. Free the seats and refund.
+    await Promise.all(reservationIds.map((id) =>
+      merpi.delete(`/v1/merpi/validate/${id}`, { data: { customer_info: busBooking.holdPayload(plan).customer_info } }).catch(() => {})
+    ));
+    await refund('buy_failed');
+    await markFailed(txn, err.response?.data ?? { error: err.message });
+    const status = err.response?.status;
+    const message =
+      status === 409 ? 'One of the seats was just taken. Please choose different seats.'
+      : status === 404 ? 'Your seat hold expired. Please try again.'
+      : purchaseFailureMessage(err);
+    return res.status(status < 500 ? status : 502).json({ success: false, message });
+  }
+};
 
 // ─── EVENTS / EXPERIENCES ────────────────────────────────────────────────────
 // Same /v1/merpi/experience endpoint as cinema, distinguished by cinema=false.
